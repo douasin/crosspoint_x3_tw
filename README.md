@@ -154,7 +154,9 @@ SD 卡上的閱讀字型為了省空間，只收常用的字。書裡出現字�
 
 `directUrl` 可以不寫；有寫的話 X3 會先試它，連不上再用 `url`。X3 下次進「檔案傳輸 → 書庫更新器」時會把設定收進去，並刪掉這個檔。
 
-server 要自己實作。介面是純文字、一行一筆，完整定義寫在 [`src/sync/LibrarySync.h`](./src/sync/LibrarySync.h) 開頭的註解裡。這個倉不包含 server。
+現成的 server 在 [x3_tw_server](https://github.com/douasin/x3_tw_server)：在自己的電腦上一個指令就能跑，把 EPUB 或 TXT 拖進網頁就能匯入，啟動時會直接印出上面這個檔要寫的內容。
+
+想自己寫 server 也可以。介面是純文字、一行一筆，完整定義寫在 [`src/sync/LibrarySync.h`](./src/sync/LibrarySync.h) 開頭的註解裡。
 
 有設 server 之後，閱讀時間改由 server 計算並彙整（可以和其它裝置的閱讀時間合在一起），X3 不再自己整理。
 
