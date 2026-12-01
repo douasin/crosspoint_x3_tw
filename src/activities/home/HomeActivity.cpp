@@ -26,9 +26,10 @@
 #include "components/UITheme.h"
 #include "fontIds.h"
 #include "util/BookProgress.h"
+#include "util/ReadingDisplay.h"
 
 int HomeActivity::getMenuItemCount() const {
-  int count = 4;  // File Browser, Library, File transfer, Settings
+  int count = 5;  // File Browser, Library, File transfer, Reading time, Settings
   if (!recentBooks.empty()) {
     count += recentBooks.size();
   }
@@ -258,7 +259,18 @@ void HomeActivity::onEnter() {
                        hasContinueReading);
   } else if (hasContinueReading &&
              (SETTINGS.uiTheme == CrossPointSettings::LYRA || SETTINGS.uiTheme == CrossPointSettings::COVER_GRID)) {
-    continueReadingProgress = loadBookProgress(recentBooks.front().path);
+    // A book that names its places shows its place. Its percentage goes with the same switch as the
+    // chapter's page total in the reader: off, how far through the book the reader is stays unknown.
+    recentBooks.front().place = loadBookPlace(recentBooks.front().path);
+    if (recentBooks.front().place.empty() || SETTINGS.statusBarChapterPageTotal) {
+      continueReadingProgress = loadBookProgress(recentBooks.front().path);
+    }
+  }
+  // Such a book is spread over the files of a folder; it goes by the folder's name, not a file's title.
+  for (auto& book : recentBooks) {
+    if (reading_display::kindOfBookAt(book.path) == reading_display::Kind::None) continue;
+    const std::string folderName = folderNameOfBookAt(book.path);
+    if (!folderName.empty()) book.title = folderName;
   }
 
   const auto base = static_cast<int>(recentBooks.size());
@@ -339,6 +351,9 @@ void HomeActivity::loop() {
         break;
       case HomeMenuItem::FILE_TRANSFER:
         onFileTransferOpen();
+        break;
+      case HomeMenuItem::READING_STATS:
+        activityManager.goToReadingStats();
         break;
       case HomeMenuItem::SETTINGS_MENU:
         onSettingsOpen();
@@ -554,8 +569,8 @@ void HomeActivity::render(RenderLock&&) {
 
   // Build menu items dynamically
   std::vector<const char*> menuItems = {tr(STR_BROWSE_FILES), tr(STR_LIBRARY), tr(STR_FILE_TRANSFER),
-                                        tr(STR_SETTINGS_TITLE)};
-  std::vector<UIIcon> menuIcons = {Folder, Library, Transfer, Settings};
+                                        tr(STR_READING_STATS), tr(STR_SETTINGS_TITLE)};
+  std::vector<UIIcon> menuIcons = {Folder, Library, Transfer, Recent, Settings};
 
   if (slotItem() != HomeMenuItem::NONE) {
     menuItems.insert(menuItems.begin() + 2, hasPlugins ? tr(STR_PLUGINS) : tr(STR_OPDS_BROWSER));

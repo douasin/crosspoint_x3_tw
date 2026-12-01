@@ -153,7 +153,22 @@ class SdCardFont {
   // Used to generate deterministic font IDs for section cache invalidation.
   uint32_t contentHash() const { return contentHash_; }
 
+  // Hash of which code points the file holds, style by style (computed during load). Two files
+  // whose headers match but which hold different characters differ here.
+  uint32_t coverageHash() const { return coverageHash_; }
+
+  // A second font, not owned, that holds characters this one lacks. While one is set, building the
+  // advance table leaves out the code points this font lacks and the supplement has (their width
+  // is then taken from the glyph itself), instead of caching the replacement glyph's width for them.
+  void setSupplement(SdCardFont* supplement) { supplement_ = supplement; }
+  SdCardFont* supplement() const { return supplement_; }
+
+  // True when the file holds a glyph for the code point in the style that `style` resolves to.
+  bool isCodepointCovered(uint32_t codepoint, uint8_t style);
+
  private:
+  SdCardFont* supplement_ = nullptr;
+  uint32_t coverageHash_ = 0;
   // Per-style metadata (parsed from file header/TOC)
   struct CpFontHeader {
     uint32_t intervalCount = 0;

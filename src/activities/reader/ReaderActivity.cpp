@@ -20,8 +20,11 @@
 #include "SdCardFontSystem.h"
 #include "XtcReaderActivity.h"
 #include "activities/RenderLock.h"
+#include "sync/LibrarySyncStore.h"
 #include "sync/ReadingSessionLog.h"
 #include "util/PluginEvents.h"
+#include "util/ReadingLog.h"
+#include "util/ReadingStats.h"
 
 ReaderActivity::ReaderActivity(const char* name, GfxRenderer& renderer, MappedInputManager& mappedInput,
                                std::string bookPath, const bool allowFastInitialRefresh)
@@ -55,6 +58,12 @@ void ReaderActivity::disableFastInitialRefresh() { pagesUntilFullRefresh = 0; }
 void ReaderActivity::notePageTurn(const bool forward, const bool succeeded) {
   RenderLock lock(*this);
   readerSession.noteTurn(forward, succeeded);
+  if (succeeded) pageShownIsNew.store(true, std::memory_order_release);
+}
+
+void ReaderActivity::noteNewPageShownInReadingLog() {
+  if (!pageShownIsNew.exchange(false, std::memory_order_acq_rel)) return;
+  reading_log::notePageShown(bookPath, millis(), trustedtime::trustedNow());
 }
 
 void ReaderActivity::onEnter() {
@@ -113,6 +122,13 @@ void ReaderActivity::onExit() {
 
   LOG_INF("MEM", "reader exit: free=%u max_block=%u", (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap());
 
+  reading_log::endStretchAndAppendToLog();
+  // A log that no server takes is kept small here.
+  const int64_t now = trustedtime::trustedNow();
+  if (LIBRARY_SYNC.url.empty() && now != 0 && reading_stats::isLogLargeEnoughToMerge()) {
+    reading_stats::mergeLogIntoSummaryAndRemoveLog(now);
+  }
+
   // Flush BEFORE the ReaderExit event: the session's final progress must be
   // durable before a subscriber can act on the exit notification.
   flushReaderSession();
@@ -135,7 +151,10 @@ void ReaderActivity::onExit() {
   endOfBookOptionsReady.store(false, std::memory_order_release);
 }
 
-void ReaderActivity::prepareForSleep() { flushReaderSession(); }
+void ReaderActivity::prepareForSleep() {
+  reading_log::endStretchAndAppendToLog();
+  flushReaderSession();
+}
 
 void ReaderActivity::flushReaderSession() {
   if (!readerSession.isEmitWorthy()) {
@@ -278,11 +297,13 @@ void ReaderActivity::render(RenderLock&&) {
     onEndOfBookRendered();
     markPageRendered();
     readerSession.onRenderComplete(millis(), trustedtime::trustedNow(), getProgressBasisPoints());
+    noteNewPageShownInReadingLog();
     return;
   }
 
   renderBook();
   readerSession.onRenderComplete(millis(), trustedtime::trustedNow(), getProgressBasisPoints());
+  noteNewPageShownInReadingLog();
 }
 
 bool ReaderActivity::handleForcedRefresh() {

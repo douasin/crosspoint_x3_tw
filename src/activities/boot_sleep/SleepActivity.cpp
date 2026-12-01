@@ -8,6 +8,7 @@
 #include <FontCacheManager.h>
 #include <FsHelpers.h>
 #include <GfxRenderer.h>
+#include <HalClock.h>
 #include <HalDisplay.h>
 #include <HalGPIO.h>
 #include <HalStorage.h>
@@ -31,6 +32,9 @@
 #include "fontIds.h"
 #include "images/Logo120.h"
 #include "images/MoonIcon.h"
+#include "util/FixedSleepImage.h"
+#include "util/WallpaperLayout.h"
+#include "util/WallpaperSlots.h"
 
 namespace {
 // Metalio: B/W sleep images use the full 0xF7 waveform instead of HALF (two
@@ -65,6 +69,8 @@ bool useOriginalCoverThresholds(const GfxRenderer& renderer) {
 }
 
 // Kept separate from normal custom sleep sources so alpha-overlay art does not mix with full-screen wallpapers.
+// A folder that is never created, for the second-folder argument when only one folder is wanted.
+constexpr char NO_SLEEP_DIR[] = "/.sleep_none";
 constexpr char TRANSPARENT_SLEEP_ROOT_BMP[] = "/sleep-overlay.bmp";
 constexpr char TRANSPARENT_SLEEP_ROOT_PNG[] = "/sleep-overlay.png";
 constexpr char TRANSPARENT_SLEEP_DIR[] = "/.sleep-overlay";
@@ -709,7 +715,8 @@ void SleepActivity::onEnter() {
 
   const uint8_t sleepScreen = SETTINGS.sleepScreen;
   if (sleepScreen == CrossPointSettings::SLEEP_SCREEN_MODE::TRANSPARENT_CUSTOM ||
-      sleepScreen == CrossPointSettings::SLEEP_SCREEN_MODE::COVER_TRANSPARENT) {
+      sleepScreen == CrossPointSettings::SLEEP_SCREEN_MODE::COVER_TRANSPARENT ||
+      sleepScreen == CrossPointSettings::SLEEP_SCREEN_MODE::COVER_CUSTOM_TRANSPARENT) {
     // Transparent mode retains the current framebuffer. Materialize any
     // output-level inversion first so the retained content keeps its visible
     // polarity after the display driver returns to normal.
@@ -722,7 +729,8 @@ void SleepActivity::onEnter() {
       renderer.setOrientation(GfxRenderer::Orientation::Portrait);
     }
     releaseSdFontCachesForDecode(renderer);
-    if (sleepScreen == CrossPointSettings::SLEEP_SCREEN_MODE::COVER_TRANSPARENT) {
+    if (sleepScreen == CrossPointSettings::SLEEP_SCREEN_MODE::COVER_TRANSPARENT ||
+        (sleepScreen == CrossPointSettings::SLEEP_SCREEN_MODE::COVER_CUSTOM_TRANSPARENT && APP_STATE.lastSleepFromReader)) {
       return renderCoverSleepScreen();
     }
     return renderTransparentCustomSleepScreen();
@@ -812,18 +820,40 @@ bool SleepActivity::renderCustomSleepBmp(const std::string& path) const {
   return true;
 }
 
-void SleepActivity::renderCustomSleepScreen() const {
-  // /sleep.bmp on the SD root takes priority over both custom sleep directories.
-  if (renderCustomSleepBmp("/sleep.bmp")) return;
+bool SleepActivity::renderFirstUsableSleepImage(bool (SleepActivity::*renderImageAt)(const std::string&) const) const {
+  // The image chosen to be shown on every sleep.
+  const auto renderFixedImage = [&]() {
+    const std::string fixedImagePath = fixed_sleep_image::path();
+    return !fixedImagePath.empty() && (this->*renderImageAt)(fixedImagePath);
+  };
+  // A time slot that applies now shows its own images; with none in its folder it shows nothing.
+  const auto renderImageOfActiveSlot = [&]() {
+    struct tm now;
+    if (!SETTINGS.clockHasBeenSynced || !halClock.localTime(now)) return false;
+    const int slot = wallpaper_slots::activeSlotAt(wallpaper_slots::load(), now);
+    if (slot < 0) return false;
+    std::string slotImagePath;
+    selectRandomSleepFile(wallpaper_slots::dirOf(slot).c_str(), NO_SLEEP_DIR, SleepRecentKind::Standard, slotImagePath);
+    if (slotImagePath.empty()) return false;
+    delay(100);
+    return (this->*renderImageAt)(slotImagePath);
+  };
+  // Which of the two is looked at first is part of the layout; the general images come after both.
+  if (wallpaper_layout::isTimeSlotsBeforeFixedImage()) {
+    if (renderImageOfActiveSlot() || renderFixedImage()) return true;
+  } else {
+    if (renderFixedImage() || renderImageOfActiveSlot()) return true;
+  }
 
   std::string selectedPath;
   selectRandomSleepFile("/.sleep", "/sleep", SleepRecentKind::Standard, selectedPath);
-  if (!selectedPath.empty()) {
-    delay(100);
-    if (renderCustomSleepBmp(selectedPath)) return;
-  }
+  if (selectedPath.empty()) return false;
+  delay(100);
+  return (this->*renderImageAt)(selectedPath);
+}
 
-  renderDefaultSleepScreen();
+void SleepActivity::renderCustomSleepScreen() const {
+  if (!renderFirstUsableSleepImage(&SleepActivity::renderCustomSleepBmp)) renderDefaultSleepScreen();
 }
 
 // Sleep screens paint with kSleepClean (after the white clean in onEnter): HALF, not
@@ -892,7 +922,8 @@ void SleepActivity::renderBitmapSleepScreen(const Bitmap& bitmap, const bool pre
   if (absolute) {
     // Full-screen modes already cleaned to white in onEnter; Cover + Transparent
     // skips that clean, so its plain-cover fallback cleans here.
-    if (preserveBackground || SETTINGS.sleepScreen == CrossPointSettings::SLEEP_SCREEN_MODE::COVER_TRANSPARENT) {
+    if (preserveBackground || SETTINGS.sleepScreen == CrossPointSettings::SLEEP_SCREEN_MODE::COVER_TRANSPARENT ||
+        SETTINGS.sleepScreen == CrossPointSettings::SLEEP_SCREEN_MODE::COVER_CUSTOM_TRANSPARENT) {
       cleanBeforeAbsoluteGray(renderer);
     }
     if (!renderer.displayGrayscaleBase(sleepGrayscaleMode(renderer))) return;
@@ -1022,13 +1053,12 @@ bool SleepActivity::renderSleepOverlayPath(const std::string& path) const {
 }
 
 void SleepActivity::renderTransparentCustomSleepScreen() const {
-  if (renderSleepOverlayPath(TRANSPARENT_SLEEP_ROOT_BMP)) return;
-  if (renderSleepOverlayPath(TRANSPARENT_SLEEP_ROOT_PNG)) return;
-
-  std::string selectedPath;
-  selectRandomSleepFile(TRANSPARENT_SLEEP_DIR, TRANSPARENT_SLEEP_LEGACY_DIR, SleepRecentKind::Overlay, selectedPath);
-
-  if (!selectedPath.empty() && renderSleepOverlayPath(selectedPath)) return;
+  // The same images as without the overlay, chosen the same way; drawn over the current frame, the
+  // tones the layout names left clear.
+  renderer.setTransparentTones(wallpaper_layout::load().transparentTones);
+  const bool rendered = renderFirstUsableSleepImage(&SleepActivity::renderSleepOverlayPath);
+  renderer.setTransparentTones(GfxRenderer::WHITE_TONE_ONLY);
+  if (rendered) return;
 
   LOG_ERR("SLP", "No valid transparent sleep overlay found");
   if (overlayCover) {
@@ -1048,6 +1078,7 @@ void SleepActivity::renderCoverSleepScreen() const {
       renderNoCoverSleepScreen = &SleepActivity::renderCustomSleepScreen;
       break;
     case (CrossPointSettings::SLEEP_SCREEN_MODE::COVER_TRANSPARENT):
+    case (CrossPointSettings::SLEEP_SCREEN_MODE::COVER_CUSTOM_TRANSPARENT):
       renderNoCoverSleepScreen = &SleepActivity::renderTransparentCustomSleepScreen;
       withOverlay = true;
       break;

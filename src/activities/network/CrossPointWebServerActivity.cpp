@@ -161,6 +161,19 @@ void CrossPointWebServerActivity::onNetworkModeSelected(const NetworkMode mode) 
   }
   LOG_DBG("WEBACT", "Network mode selected: %s", modeName);
 
+  // The library updater joins Wi-Fi itself, on a fresh heap. Wi-Fi is still on
+  // if the user backed out of Join Network; turn it off so onExit does not
+  // restart to Home.
+  if (mode == NetworkMode::LIBRARY_SYNC) {
+    if (WiFi.getMode() != WIFI_MODE_NULL) {
+      WiFi.disconnect(false);
+      WiFi.mode(WIFI_OFF);
+    }
+    silentRestartToLibrarySync();  // does not return on non-touch boards
+    activityManager.goToLibrarySync();
+    return;
+  }
+
   // The OPDS browser joins Wi-Fi itself. Wi-Fi is still on if the user backed
   // out of Join Network; turn it off so onExit does not restart to Home.
   if (mode == NetworkMode::OPDS_BROWSER) {

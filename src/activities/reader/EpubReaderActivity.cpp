@@ -62,6 +62,7 @@
 #include "sync/SyncEngine.h"
 #include "util/BookmarkUtil.h"
 #include "util/ButtonNavigator.h"
+#include "util/ReadingDisplay.h"
 #include "util/ScreenshotUtil.h"
 
 namespace {
@@ -601,6 +602,11 @@ void EpubReaderActivity::startClipSelection(const int initialX, const int initia
   renderer.getOrientedViewableTRBL(&marginTop, &marginRight, &marginBottom, &marginLeft);
   marginTop += SETTINGS.screenMargin;
   marginLeft += SETTINGS.screenMargin;
+  marginRight += SETTINGS.screenMargin;
+  // A page of vertical writing starts at the top right corner; see renderContents.
+  const bool verticalWriting = SETTINGS.readerVerticalWriting;
+  const int pageX = verticalWriting ? marginTop : marginLeft;
+  const int pageY = verticalWriting ? marginRight : marginTop;
 
   std::string chapterTitle;
   const int tocIndex = epub->getTocIndexForSpineIndex(currentSpineIndex);
@@ -608,8 +614,8 @@ void EpubReaderActivity::startClipSelection(const int initialX, const int initia
   std::string bookTitle = epub->getTitle();
   std::string author = epub->getAuthor();
 
-  auto activity = makeUniqueNoThrow<ClipSelectionActivity>(renderer, mappedInput, std::move(pages), marginLeft,
-                                                           marginTop, initialX, initialY, mode);
+  auto activity = makeUniqueNoThrow<ClipSelectionActivity>(renderer, mappedInput, std::move(pages), pageX, pageY,
+                                                           initialX, initialY, mode, verticalWriting);
   if (activity && restoreSelection.valid) activity->setInitialSelection(restoreSelection);
   if (!activity) {
     LOG_ERR("CLIP", "Failed to allocate clipping selection activity");
@@ -671,8 +677,9 @@ void EpubReaderActivity::startClipSelection(const int initialX, const int initia
         vocabulary.seriesIndex = vocabularyMetadata->seriesIndex;
       }
       auto lookup = makeUniqueNoThrow<DictionaryWordSelectActivity>(
-          renderer, mappedInput, std::move(page), left + SETTINGS.screenMargin, top + SETTINGS.screenMargin,
-          clipping.text, std::move(vocabulary));
+          renderer, mappedInput, std::move(page),
+          (SETTINGS.readerVerticalWriting ? top : left) + SETTINGS.screenMargin,
+          (SETTINGS.readerVerticalWriting ? right : top) + SETTINGS.screenMargin, clipping.text, std::move(vocabulary));
       if (!lookup) {
         LOG_ERR("CLIP", "OOM: dictionary lookup activity");
         requestUpdate();
@@ -721,8 +728,11 @@ void EpubReaderActivity::openFootnoteSelect(const bool reopenMenuOnCancel) {
                                    &orientedMarginLeft);
   orientedMarginTop += SETTINGS.screenMargin;
   orientedMarginLeft += SETTINGS.screenMargin;
-  auto selector = makeUniqueNoThrow<EpubReaderFootnoteSelectActivity>(renderer, mappedInput, std::move(page),
-                                                                      orientedMarginLeft, orientedMarginTop);
+  orientedMarginRight += SETTINGS.screenMargin;
+  // A page of vertical writing starts at the top right corner; see renderContents.
+  auto selector = makeUniqueNoThrow<EpubReaderFootnoteSelectActivity>(
+      renderer, mappedInput, std::move(page), SETTINGS.readerVerticalWriting ? orientedMarginTop : orientedMarginLeft,
+      SETTINGS.readerVerticalWriting ? orientedMarginRight : orientedMarginTop);
   if (!selector) {
     LOG_ERR("ERA", "OOM: EpubReaderFootnoteSelectActivity");
     return;
@@ -838,7 +848,10 @@ void EpubReaderActivity::loop() {
   }
 
   const auto touch =
-      ReaderUtils::detectTouchPageTurn(renderer, mappedInput, ReaderUtils::isRtlBookLanguage(epub->getLanguage()));
+      // Vertical writing reads towards the left, as a right-to-left book does: the next page lies to the left.
+      ReaderUtils::detectTouchPageTurn(
+          renderer, mappedInput,
+          ReaderUtils::isRtlBookLanguage(epub->getLanguage()) || SETTINGS.readerVerticalWriting);
 
   if (showBookmarkMessage && (millis() - bookmarkMessageTime) >= ReaderUtils::BOOKMARK_MESSAGE_DURATION_MS) {
     showBookmarkMessage = false;
@@ -1014,8 +1027,12 @@ void EpubReaderActivity::loop() {
     int touchX = 0;
     int touchY = 0;
     if (mappedInput.wasScreenTapped(touchX, touchY)) {
-      const auto* link = EpubReaderUtils::linkAtPoint(currentPageLinks, touchX, touchY, currentPageLinkMarginLeft,
-                                                      currentPageLinkMarginTop);
+      // With vertical writing the page lies a quarter turn clockwise: along its lines is down the
+      // screen, across them is leftwards from the right edge.
+      const int alongLine = SETTINGS.readerVerticalWriting ? touchY : touchX;
+      const int acrossLines = SETTINGS.readerVerticalWriting ? renderer.getScreenWidth() - 1 - touchX : touchY;
+      const auto* link = EpubReaderUtils::linkAtPoint(currentPageLinks, alongLine, acrossLines,
+                                                      currentPageLinkMarginLeft, currentPageLinkMarginTop);
       if (link) {
         navigateToHref(link->href, true);
         haptic_feedback::touchAction();
@@ -1314,6 +1331,24 @@ void EpubReaderActivity::onReaderMenuConfirm(EpubReaderMenuActivity::MenuAction 
       // Handled in-place by EpubReaderMenuActivity so its On/Off value updates
       // without closing the menu.
       break;
+    case EpubReaderMenuActivity::MenuAction::VERTICAL_WRITING: {
+      // The chapter is laid out anew for the other direction when the menu closes; the menu
+      // comes back at once to show the new state.
+      {
+        RenderLock lock;
+        if (section) {
+          rememberCurrentContentOffset();
+          cachedSpineIndex = currentSpineIndex;
+          cachedChapterTotalPageCount = section->pageCount;
+          nextPageNumber = section->currentPage;
+        }
+        section.reset();
+      }
+      SETTINGS.readerVerticalWriting = SETTINGS.readerVerticalWriting == 0 ? 1 : 0;
+      SETTINGS.saveToFile();
+      openReaderMenu();
+      break;
+    }
     case EpubReaderMenuActivity::MenuAction::FRONTLIGHT:
       // Handled in-place by EpubReaderMenuActivity using the live frontlight HAL.
       break;
@@ -1766,8 +1801,13 @@ void EpubReaderActivity::renderBook() {
     orientedMarginBottom += SETTINGS.screenMargin + statusLane;
   }
 
-  const uint16_t viewportWidth = renderer.getScreenWidth() - orientedMarginLeft - orientedMarginRight;
-  const uint16_t viewportHeight = renderer.getScreenHeight() - orientedMarginTop - orientedMarginBottom;
+  // Vertical writing: the page is laid out as horizontal lines for the text area lying on its side,
+  // and drawn turned a quarter turn clockwise (renderContents), so a line runs the height of the
+  // area and the lines fill its width.
+  const uint16_t textAreaWidth = renderer.getScreenWidth() - orientedMarginLeft - orientedMarginRight;
+  const uint16_t textAreaHeight = renderer.getScreenHeight() - orientedMarginTop - orientedMarginBottom;
+  const uint16_t viewportWidth = SETTINGS.readerVerticalWriting ? textAreaHeight : textAreaWidth;
+  const uint16_t viewportHeight = SETTINGS.readerVerticalWriting ? textAreaWidth : textAreaHeight;
   buildViewportWidth = viewportWidth;
   buildViewportHeight = viewportHeight;
 
@@ -2036,8 +2076,9 @@ void EpubReaderActivity::renderBook() {
     currentPageVisibleOffset = p->visibleTextOffset;
     currentPageFootnotes = std::move(p->footnotes);
     currentPageLinks = std::move(p->links);
-    currentPageLinkMarginLeft = orientedMarginLeft;
-    currentPageLinkMarginTop = orientedMarginTop;
+    // The page's own origin; with vertical writing that is its top right corner (see renderContents).
+    currentPageLinkMarginLeft = SETTINGS.readerVerticalWriting ? orientedMarginTop : orientedMarginLeft;
+    currentPageLinkMarginTop = SETTINGS.readerVerticalWriting ? orientedMarginRight : orientedMarginTop;
 
     const auto start = millis();
     renderContents(std::move(p), orientedMarginTop, orientedMarginRight, orientedMarginBottom, orientedMarginLeft);
@@ -2176,9 +2217,30 @@ void EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int or
     ~PxcSlotGuard() { ImageBlock::releaseRenderCache(); }
   } pxcSlotGuard;
 
+  // Vertical writing: while one of these is alive, what is drawn is turned a quarter turn clockwise
+  // and the characters that stand upright in vertical text are turned back. The page's own origin
+  // is then the top right corner of the text area: its x runs down from the top margin, its y runs
+  // leftwards from the right margin.
+  struct TurnedPageScope {
+    GfxRenderer& renderer;
+    const bool turned;
+    TurnedPageScope(GfxRenderer& renderer, const bool turned) : renderer(renderer), turned(turned) {
+      if (turned) renderer.beginQuarterTurnClockwise();
+    }
+    ~TurnedPageScope() {
+      if (turned) renderer.endQuarterTurn();
+    }
+  };
+  const bool verticalWriting = SETTINGS.readerVerticalWriting;
+  const int pageX = verticalWriting ? orientedMarginTop : orientedMarginLeft;
+  const int pageY = verticalWriting ? orientedMarginRight : orientedMarginTop;
+
   auto* fcm = renderer.getFontCacheManager();
   auto scope = fcm->createPrewarmScope();
-  page->render(renderer, fontId, orientedMarginLeft, orientedMarginTop);
+  {
+    const TurnedPageScope turnedPage(renderer, verticalWriting);
+    page->render(renderer, fontId, pageX, pageY);
+  }
   // Scan the status bar too: a CJK book/chapter title redirected to the SD
   // fallback font joins the page's single batch prewarm instead of triggering
   // its own SD pass after the scope ends.
@@ -2224,25 +2286,34 @@ void EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int or
   const bool overlapRefresh = tiledGrayscale && grayscale.asyncBase && !pageHasImages;
   auto renderGrayscalePass = [&]() {
     // A4 gray planes replace the full page, including its clipping highlights.
-    if (BoardConfig::isEegoA4()) drawClippingHighlights(*page, fontId, orientedMarginTop, orientedMarginLeft);
-    if (absoluteImageGrayscale || needsTextGrayscale) {
-      page->render(renderer, fontId, orientedMarginLeft, orientedMarginTop);
-    } else {
-      page->renderImages(renderer, fontId, orientedMarginLeft, orientedMarginTop);
+    {
+      const TurnedPageScope turnedPage(renderer, verticalWriting);
+      if (BoardConfig::isEegoA4()) drawClippingHighlights(*page, fontId, pageY, pageX);
+      if (absoluteImageGrayscale || needsTextGrayscale) {
+        page->render(renderer, fontId, pageX, pageY);
+      } else {
+        page->renderImages(renderer, fontId, pageX, pageY);
+      }
     }
     // A4 replaces the whole frame with its gray planes, including the status bar.
     if (absoluteImageGrayscale || BoardConfig::isEegoA4()) renderStatusBar();
   };
 
   if (pageHasImagesNeedingDecode) {
-    page->renderWithImagePlaceholders(renderer, fontId, orientedMarginLeft, orientedMarginTop);
+    {
+      const TurnedPageScope turnedPage(renderer, verticalWriting);
+      page->renderWithImagePlaceholders(renderer, fontId, pageX, pageY);
+    }
     renderStatusBar();
     renderer.displayBuffer(HalDisplay::FAST_REFRESH);
     renderer.clearScreen();
   }
 
-  drawClippingHighlights(*page, fontId, orientedMarginTop, orientedMarginLeft);
-  page->render(renderer, fontId, orientedMarginLeft, orientedMarginTop);
+  {
+    const TurnedPageScope turnedPage(renderer, verticalWriting);
+    drawClippingHighlights(*page, fontId, pageY, pageX);
+    page->render(renderer, fontId, pageX, pageY);
+  }
   renderStatusBar();
   const auto tBwRender = millis();
 
@@ -2445,6 +2516,13 @@ int EpubReaderActivity::clippingAtPoint(const Page& page, const int x, const int
   const int fontId = SETTINGS.getReaderFontId();
   const uint32_t signature =
       readerRenderSpecSignature(SETTINGS.readerRenderSpec(buildViewportWidth, buildViewportHeight));
+  // With vertical writing the page lies a quarter turn clockwise with its origin at the top right
+  // corner: along its lines is down the screen, across them is leftwards from the right edge.
+  const bool verticalWriting = SETTINGS.readerVerticalWriting;
+  const int alongLine = verticalWriting ? y : x;
+  const int acrossLines = verticalWriting ? renderer.getScreenWidth() - 1 - x : y;
+  const int pageX = (verticalWriting ? top : left) + SETTINGS.screenMargin;
+  const int pageY = (verticalWriting ? right : top) + SETTINGS.screenMargin;
   uint16_t wordIndex = 0;
   for (const auto& element : page.elements) {
     if (element->getTag() != TAG_PageLine) continue;
@@ -2459,9 +2537,10 @@ int EpubReaderActivity::clippingAtPoint(const Page& page, const int x, const int
                                                  style, block->getBlockStyle().characterSpacing);
       if (width <= 0) continue;
       const uint16_t index = wordIndex++;
-      const Rect rect =
-          clippingWordRect(renderer, fontId, line, i, top + SETTINGS.screenMargin, left + SETTINGS.screenMargin, width);
-      if (x < rect.x || x >= rect.x + rect.width || y < rect.y || y >= rect.y + rect.height) continue;
+      const Rect rect = clippingWordRect(renderer, fontId, line, i, pageY, pageX, width);
+      if (alongLine < rect.x || alongLine >= rect.x + rect.width || acrossLines < rect.y ||
+          acrossLines >= rect.y + rect.height)
+        continue;
       const auto range = block->wordSourceRange(i);
       for (size_t j = 0; j < CLIPPINGS.clippingCount(); ++j) {
         if (clippingContainsWord(*CLIPPINGS.clippingAt(j), currentSpineIndex, section->currentPage, section->pageCount,
@@ -2600,8 +2679,30 @@ void EpubReaderActivity::renderStatusBar() const {
     title = epub ? epub->getTitle() : "";
   }
 
+  if (!readingDisplayLoaded && epub) {
+    readingDisplayKind = reading_display::kindOfBookAt(epub->getPath());
+    readingDisplayLoaded = true;
+  }
+  const bool namesPlaces = readingDisplayKind != reading_display::Kind::None;
+  // The lookup reads book.bin; a page render draws the bar several times.
+  if (namesPlaces && readingPlaceSpine != currentSpineIndex && epub) {
+    const int tocIndex = epub->getTocIndexForSpineIndex(currentSpineIndex);
+    const int fileNumber = reading_display::leadingNumberOfFileAt(epub->getPath());
+    char place[48] = "";
+    if (readingDisplayKind == reading_display::Kind::Chapter) {
+      // The file's name starts with the number of its first chapter.
+      if (tocIndex != -1) snprintf(place, sizeof(place), tr(STR_READING_PLACE_CHAPTER_FORMAT), fileNumber + tocIndex);
+    } else if (tocIndex != -1) {
+      snprintf(place, sizeof(place), tr(STR_READING_PLACE_VOLUME_CHAPTER_FORMAT), fileNumber, tocIndex + 1);
+    } else {
+      snprintf(place, sizeof(place), tr(STR_READING_PLACE_VOLUME_FORMAT), fileNumber);
+    }
+    readingPlace = place;
+    readingPlaceSpine = currentSpineIndex;
+  }
+
   GUI.drawStatusBar(renderer, bookProgress, currentPage, pageCount, title, 0, textYOffset, true, currentPageBookmarked,
-                    section ? section->isBuilding() : false);
+                    section ? section->isBuilding() : false, namesPlaces ? readingPlace.c_str() : nullptr);
 }
 
 // ---------------------------------------------------------------------------
@@ -2888,6 +2989,7 @@ void EpubReaderActivity::renderOverlay() {
       using MA = EpubReaderMenuActivity::MenuAction;
       const auto action = self->moreItems[i].action;
       if (action == MA::NIGHT_MODE) GUI.setCheckboxRow(item, SETTINGS.screenInverted);
+      if (action == MA::VERTICAL_WRITING) GUI.setCheckboxRow(item, SETTINGS.readerVerticalWriting);
       if (action == MA::BLUETOOTH) GUI.setCheckboxRow(item, SETTINGS.ble.enabled);
       if (action == MA::FRONTLIGHT) GUI.setCheckboxRow(item, Frontlight.isOn());
     };

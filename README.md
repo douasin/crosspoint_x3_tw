@@ -1,300 +1,183 @@
-# CrossPoint Reader
+# CrossPoint X3 繁中版
 
-[![Fund contributors](https://img.shields.io/badge/%F0%9F%91%91_Fund_contributors-royalty.dev-BB953A?style=for-the-badge&labelColor=1a1a1a)](https://app.royalty.dev/crosspoint-reader/crosspoint-reader)
+給 Xteink X3 用的繁體中文閱讀器韌體，以開源的 [CrossPoint Reader](https://github.com/crosspoint-reader/crosspoint-reader) 為基礎修改。
 
-CrossPoint is open-source e-reader firmware - community-built, fully hackable, free forever. It's maintained by a growing community of developers and readers who believe your device should do what you want - not what a manufacturer decided for you.
+上游原有的功能（EPUB 閱讀、書籤、摘錄、字典、SD 卡字型、無線傳檔等）都還在；這個版本多做的是下面這幾樣，全部針對「在 X3 上讀繁體中文書」。
 
-### Now running on:
+免費、開源，和 Xteink 以及任何裝置廠商都沒有關係。
 
-- **ESP32C3-based** Xteink X4 and X3.
-- **ESP32S3-based** Xteink X4Pro and X4Classic, Seeed reTerminal Sticky, M5PaperMono, Metalio E-Ink 4, EEGOREAD A4 and Boox Picco.
+## 這個版本多了什麼
 
-Check [our Devices page](https://crosspointreader.com/devices) for the full list.
+### 閱讀統計與熱度圖
 
-![CrossPoint Reader running on Xteink device](./docs/images/cover.jpg)
+X3 在每次翻到新的一頁時記下時間，首頁選單的「閱讀統計」把它整理成：
 
-> If you're planning to buy an Xteink device, consider purchasing an **X3/X4 Developer Edition** through https://crosspointreader.com. CrossPoint receives a small share of each sale, helping fund development costs.
+- 今天、本週、本月、累計各讀了多久，以及連續閱讀幾天
+- 近幾週的熱度圖：一天一格，讀得越久顏色越深
+- 一週裡的閱讀時段：星期幾的幾點最常在讀
+- 讀最多的書
 
-## What can CrossPoint do?
+兩次翻頁之間停了 3 分鐘以內算在讀，超過的部分不算；一天從凌晨 4 點開始，所以半夜讀到一兩點仍然算在前一天。
 
-- **Reader engine**: EPUB 2/3 rendering with embedded-style option, image handling, hyphenation, kerning, adaptive table layouts, native CJK ruby annotations, chapter navigation, footnotes, bookmarks, dictionary lookups ([StarDict](docs/dictionary.md)), go-to-percent, auto page turn, orientation control, focus reading, KOReader progress sync and more.
+不需要 server。只要 X3 的時鐘對過時（連一次 Wi-Fi 就會對時），之後離線也照常記錄。
 
-- **Various formats**: native handling for `.epub`, `.xtc/.xtch`, `.txt`, and `.bmp`.
+### 桌布管理
 
-- **Touch reading**: follow EPUB links and look up words in the dictionary on touch-enabled devices.
+休眠畫面不只是放一張圖。在「設定 → 顯示 → 桌布」裡可以：
 
-- **Highlights and clippings**: highlight text in EPUBs and save excerpts as clippings. Use the reader menu on button devices, or hold a word and drag the selection handles on touch devices. Look up selected words or phrases in the dictionary. Enable Sync Clippings to sync saved excerpts through a compatible CrossPoint Sync server. See [Clippings and Highlights](USER_GUIDE.md#53-clippings-and-highlights).
+- 輪播：多張圖每次休眠換一張
+- 時段：最多六個時段，各自指定星期幾、幾點到幾點，各放各的圖。例如上班時間顯示工牌，晚上顯示喜歡的圖
+- 固定顯示：指定某一張每次都顯示
+- 決定時段和固定圖誰優先
+- 疊在目前畫面上：休眠時保留正在讀的那一頁，把桌布疊上去；可以選白、淺灰、深灰哪幾種深淺要透明
+- 閱讀中休眠改用書的封面
+- 在 X3 上直接瀏覽每一張圖、搬到別的用途、刪除，並預覽疊圖的效果
 
-- **Screenshots.**
+### 直書
 
-- **Custom fonts**: install your favorite fonts on the SD card.
+字由上到下、行由右到左，往左是下一頁。中文字、注音、全形標點保持直立，括號與破折號自動轉成直排的樣子，插圖維持正的。
 
-- **Tilt page turn (X3 and Sticky)**.
+在「設定」的閱讀清單，或閱讀中按確認鍵叫出的閱讀選單裡切換，同一本書隨時可以換，閱讀位置不會跑掉。選字、摘錄、查字典在直書下一樣能用。
 
-- **Bluetooth page turners**: pair a remote under Settings → Connectivity → Bluetooth Page Turner. Map short and long presses to page turns, chapter navigation, the reader menu, or clipping selection.
+### 缺字補充字型
 
-- **USB Drive mode (X4Pro)**: access the SD card as USB mass storage.
+SD 卡上的閱讀字型為了省空間，只收常用的字。書裡出現字型沒有的字（圈號數字、特殊符號、罕用漢字）時，原本會顯示成方框。
 
-- **Library workflow**: indexed title/author search, recently-added and alphabetical views, multilingual grouping, folder browser, recent books, and SD-cache management.
+這個版本可以在主字型旁邊放一個很小的「補充檔」，主字型沒有的字就到補充檔裡找，不用重做整套字型。
 
-- **Wireless workflows**:
-  
-  - File transfer web UI
-  - EPUB Optimizer
-  - Web settings UI/API (edit many device settings from browser)
-  - WebSocket fast uploads
-  - WebDAV handler
-  - AP mode (hotspot) and STA mode (join existing Wi-Fi), both with QR helpers
-  - Calibre wireless connect flow
-  - OPDS browser with saved servers (up to 8), search, pagination, and direct download; hold Back for one second and release in a catalog to return to the main menu
-  - OTA update checks and installs from GitHub releases
+### 繁體中文介面
 
-- **Customization**: night mode, multiple themes (Classic, Lyra, Lyra Extended, RoundedRaff), sleep screen modes including transparent overlays, front/side button remapping, status bar controls, power-button behavior, refresh cadence, and more.
+選單與說明都有繁體中文。
 
-- **Localization**: 34 UI languages and counting, including CJK font fallback and RTL support.
+### 書庫更新器（選用，需要自己的 server）
 
-- **SD card plugins**: install plugins for book catalogs, downloads, and tools in the device's web interface. Enable Plugins under Settings → Connectivity to show them on Home. On-device plugins use existing firmware screens and operations. JavaScript runs in a browser on your phone or computer, and its page must stay open while it works. Plugins follow [CrossPoint's reading-focused scope](SCOPE.md#out-of-scope). See the [plugin guide](docs/sd-plugins.md).
+如果你有自己架的書庫 server，X3 可以一鍵同步：書、閱讀位置、桌布與桌布的配置、閱讀時間、補充字型。沒有 server 的話這一項用不到，其它功能不受影響。見下面「搭配自己的 server」。
 
-### Coming soon:
+## 刷機前請先看
 
-- More themes.
+- **只能刷在 Xteink X3。** 韌體檔名裡的 `x3-x4` 是沿用上游的命名，這個版本只為 X3 編譯，不要刷在 X4 或其它機型。
+- **USB 被鎖的機器不要刷。** 部分從第三方賣場買到的 Xteink 出廠時鎖了 USB 刷機，上游的解鎖工具只支援 CrossPoint 與 CrossInk 兩種韌體。在被鎖的機器上刷其它韌體（包含這一版）可能讓機器永久無法再刷回去。細節見上游的 [README](https://github.com/crosspoint-reader/crosspoint-reader#usb-locked-devices-xteink-unlocker)。
 
-- Much more! stay tuned.
+## 安裝
 
----
+1. 到 [Releases](https://github.com/douasin/crosspoint_x3_tw/releases/latest) 下載 `crosspoint-<版本>-x3-x4.bin`。
+2. 用 USB-C 把 X3 接上電腦，喚醒機器。
+3. 打開 https://crosspointreader.com/#flash-tools ，選 X3，點「Custom .bin」，上傳剛才下載的檔。
 
-## USB-locked devices (Xteink Unlocker)
+之後有新版時，在 X3 的設定裡檢查更新就會從這個倉下載，不用再接電腦。
 
-Some Xteink units purchased from third-party stores (e.g. AliExpress) ship with USB flashing locked from the factory.
-If your device is locked, you will need to use the **Xteink Unlocker** tool available at
-https://crosspointreader.com/#unlock-tool before you can flash CrossPoint.
+要換回官方韌體或上游的 CrossPoint，同一個網頁就可以刷。
 
-**You do not need this tool if you bought your device directly from xteink.com.** Those units are not locked.
+閱讀字型不含在韌體裡，要另外放到 SD 卡，見下面「閱讀字型與補充字型」。
 
-**Not sure if your device is locked?** Power it on, connect the USB-C cable, and try flashing via the web flasher first (see
-[Install firmware](#install-firmware) below). If the browser's serial device picker does not show your device, try a different
-USB port or browser before assuming the device is locked. Only reach for the unlocker if the device still doesn't appear.
+## 不用 server 的功能：檔案怎麼放
 
-> ### ⚠️ WARNING: READ THIS BEFORE USING THE UNLOCKER ⚠️
-> 
-> **The only officially supported firmwares in the unlock tool are CrossPoint and CrossInk.**
-> 
-> Flashing any other firmware on a USB-locked device may **permanently brick the device** or leave it **permanently
-> stuck on that firmware with no recovery path**. Once USB flashing is re-locked, your only way back is via OTA, and if
-> the firmware you flashed doesn't support OTA, **there is no way out**.
+以下都是把 SD 卡接到電腦，或用 X3 的「檔案傳輸」從瀏覽器上傳。
 
-## Install firmware
+### 桌布
 
-### Web installer (recommended)
+圖放在哪個資料夾，就代表它用在哪裡：
 
-1. Connect your device to your computer via USB-C and wake/unlock the device
-2. Go to https://crosspointreader.com/#flash-tools, select your device (X3, X4, Xteink X4Pro, Seeed reTerminal Sticky, or M5PaperMono), and choose an official CrossPoint release.
-
-### Web installer (specific version)
-
-1. Connect your device to your computer via USB-C and wake/unlock the device
-2. Download the firmware file for your device from [Releases](https://github.com/crosspoint-reader/crosspoint-reader/releases), or compile yourself.
-3. Go to https://crosspointreader.com/#flash-tools, select your device, click "Custom .bin" and upload the firmware file.
-
-### Revert to Official Firmware
-
-To revert to the official firmware, you can also flash the latest official firmware using https://crosspointreader.com/#flash-tools.
-
-### Command line
-
-1. Install [`esptool`](https://github.com/espressif/esptool):
-
-```bash
-pip install esptool
+```
+/sleep            一般輪播
+/sleep_slot_1     第 1 個時段的圖
+/sleep_slot_2     第 2 個時段的圖
+…
+/sleep_slot_6     第 6 個時段的圖
+/sleep_off        留在卡上但不使用
 ```
 
-2. Download the firmware file for your device from the [releases page](https://github.com/crosspoint-reader/crosspoint-reader/releases).
-3. Connect your device via USB-C.
-4. Find the device port. On Linux, run `dmesg` after connecting. On macOS:
+- 圖檔格式：528×792、四階灰（2-bit、調色盤 0／85／170／255）、不壓縮的 BMP。這個格式韌體不用轉換，直接顯示。
+- 時段的星期與時間在 X3 上設定：「設定 → 顯示 → 桌布 → 時段」。時段要生效，X3 的時鐘要對過時。
+- 固定顯示、把圖搬到別的用途、刪除，都可以在「設定 → 顯示 → 桌布 → 圖片清單」裡做，不用回電腦搬檔案。
+- 設了固定圖、又讓固定圖優先時，時段不會生效。要讓時段先看，打開「時段優先於固定圖」。
 
-```bash
-log stream --predicate 'subsystem == "com.apple.iokit"' --info
+### 閱讀字型與補充字型
+
+[Releases](https://github.com/douasin/crosspoint_x3_tw/releases) 裡提供八套處理好的繁體中文字型，每套一個壓縮檔，裡面是六個字級的主字型、對應的補充檔與字型的授權：
+
+| 壓縮檔 | 字型 |
+|---|---|
+| `LXGWWenKaiTC` | 霞鶩文楷 TC |
+| `NotoSerifTC` | 思源宋體 |
+| `NotoSansTC` | 思源黑體 |
+| `GenWanMinTW` | 源雲明體 |
+| `GenYoMinTW` | 源樣明體 |
+| `Huninn` | 粉圓 |
+| `SweiB2Sugar` | 獅尾 B2 加糖宋體 |
+| `TaipeiSansTC` | 台北黑體 |
+
+下載想用的那幾套，解開後把整個資料夾放到 SD 卡的 `/fonts/` 底下：
+
+```
+/fonts/<字型名稱>/<字型名稱>_<字級>.cpfont          主字型
+/fonts/<字型名稱>/<字型名稱>_<字級>-sup.cpfont      這個字級的補充檔
 ```
 
-5. Flash an X3 or X4:
+例如 `/fonts/LXGWWenKaiTC/LXGWWenKaiTC_14.cpfont` 與同資料夾的 `LXGWWenKaiTC_14-sup.cpfont`。
 
-```bash
-esptool.py --chip esp32c3 --port /dev/ttyACM0 --baud 921600 write_flash 0x10000 /path/to/firmware.bin
+- 放好之後在 X3 的文字設定裡選字型。一套約 12 到 54 MB，不用全部都放。
+- 補充檔會跟著主字型自動載入，不用另外選。
+- 要用別的字型，主字型的做法和上游相同，見 [SD 卡字型說明](./docs/sd-card-fonts.md)。
+
+### 閱讀統計
+
+不用放任何檔案。記錄與統計存在 SD 卡的 `/.crosspoint/` 底下：
+
+```
+/.crosspoint/reading_log.txt             還沒整理的翻頁記錄
+/.crosspoint/reading_time_summary.txt    整理好的統計
 ```
 
-   Flash an Xteink X4Pro, Seeed reTerminal Sticky, or M5PaperMono:
+進「閱讀統計」時，X3 會把記錄整理進統計並清掉記錄。每天的數字保留最近 182 天，更早的只算在累計裡。刪掉這兩個檔就是把統計歸零。
 
-```bash
-esptool.py --chip esp32s3 --port /dev/ttyACM0 --baud 921600 write_flash 0x10000 /path/to/firmware.bin
+### 直書
+
+不用放任何檔案，在設定或閱讀選單裡切換。
+
+## 搭配自己的 server（選用）
+
+在 SD 卡根目錄放一個 `library_sync.json`：
+
+```json
+{
+  "url": "https://你的伺服器/裝置入口/",
+  "directUrl": "http://區域網路裡的位址/裝置入口/"
+}
 ```
 
-### Manual
+`directUrl` 可以不寫；有寫的話 X3 會先試它，連不上再用 `url`。X3 下次進「檔案傳輸 → 書庫更新器」時會把設定收進去，並刪掉這個檔。
 
-See [Development quick start](#development-quick-start) below.
+server 要自己實作。介面是純文字、一行一筆，完整定義寫在 [`src/sync/LibrarySync.h`](./src/sync/LibrarySync.h) 開頭的註解裡。這個倉不包含 server。
 
----
+有設 server 之後，閱讀時間改由 server 計算並彙整（可以和其它裝置的閱讀時間合在一起），X3 不再自己整理。
 
-## Custom SD-card fonts
+## 自己編譯
 
-On devices with external RAM enabled in CrossPoint, copy `.ttf`, `.otf`, or `.ttc` files to the SD card and select them as reader fonts. Put one file in `/fonts/` or `/.fonts/`, or put one family's files in a subfolder. See the [SD card font guide](./docs/sd-card-fonts.md) for the folder layout and styles.
-
-On other devices, convert the font to `.cpfont` first. `.cpfont` files also work on devices with external RAM enabled and have better performance. No firmware reflash is needed to add fonts.
-
-To make `.cpfont` files:
-
-1. Go to https://crosspointreader.com/fonts and open the "SD-card font builder" form.
-2. Upload up to four styles (regular, bold, italic, bold-italic), set the family name, point sizes, and Unicode range.
-3. Download the generated `.cpfont` files.
-4. Copy them to your SD card under `/fonts/YourFont/` (or `/.fonts/YourFont/` to hide the folder).
-5. Select the font on the device from the font settings.
-
-Conversion runs the firmware repo's `lib/EpdFont/scripts/fontconvert_sdcard.py` script unmodified, so output matches a local host build.
-
----
-
-## Documentation
-
-- [User Guide](./USER_GUIDE.md)
-- [Web server usage](./docs/webserver.md)
-- [Web server endpoints](./docs/webserver-endpoints.md)
-- [Project scope](./SCOPE.md)
-- [Contributing docs](./docs/contributing/README.md)
-- [Touch and UI development](./docs/contributing/touch-and-ui.md) - how to build new screens on the FreeInkUI activity bases (UiListActivity and friends), plus build envs for the non-Xteink touch devices
-
----
-
-## Development quick start
-
-### Prerequisites
-
-- [pioarduino PlatformIO Core](https://github.com/pioarduino/platformio-core) or [VS Code + pioarduino IDE](https://github.com/pioarduino/pioarduino-vscode-ide)
-- Python 3.8+
-- `clang-format` 21
-- USB-C cable supporting data transfer
-
-### Setup
+需要 [pioarduino PlatformIO Core](https://github.com/pioarduino/platformio-core) 與 Python 3.8 以上。
 
 ```bash
-git clone --recursive https://github.com/crosspoint-reader/crosspoint-reader
-cd crosspoint-reader
+git clone --recursive https://github.com/douasin/crosspoint_x3_tw
+cd crosspoint_x3_tw
 
-# if cloned without --recursive:
+# 如果 clone 時沒有加 --recursive：
 git submodule update --init --recursive
-```
 
-### Nix/NixOS
-
-Nix/NixOS users can enter the development shell with either `nix develop` (flakes) or `nix-shell`:
-
-```bash
-nix develop -f nix
-# or
-nix-shell nix
-```
-
-To flash a connected ESP32-C3 device, enable PlatformIO's udev rules in your NixOS configuration:
-
-```nix
-services.udev.packages = with pkgs; [ platformio-core.udev ];
-```
-
-After rebuilding the system configuration, reconnect the device or reload udev rules.
-
-### Build / flash / monitor
-
-```bash
-pio run --target upload
-```
-
-### Contributor pre-PR checks
-
-```bash
-./bin/clang-format-fix
-pio check -e default
 pio run -e default
 ```
 
-### Debugging
+編好的檔案在 `.pio/build/default/firmware.bin`。
 
-After flashing the new features, it’s recommended to capture detailed logs from the serial port.
+## 和上游的其它差異
 
-First, make sure all required Python packages are installed:
+- 「檔案傳輸」選單裡不列出 Calibre 無線連線與 OPDS 瀏覽器（程式仍在，只是不顯示）。
+- 休眠畫面相關的設定集中到「設定 → 顯示 → 桌布」這一頁。
+- 沒有「根目錄放一張 sleep.bmp 就固定顯示」這個做法，改成在圖片清單裡指定固定顯示的圖，圖留在原來的資料夾、檔名不變。
 
-```python
-python3 -m pip install pyserial colorama matplotlib
-```
+上游的使用說明仍然適用於沒有改到的部分：[使用手冊](./USER_GUIDE.md)、[字典](./docs/dictionary.md)、[無線傳檔](./docs/webserver.md)。這些文件是上游的英文原文。
 
-After that run the script:
+## 授權與來源
 
-```sh
-# For Linux
-# This was tested on Debian and should work on most Linux systems.
-python3 scripts/debugging_monitor.py
+MIT 授權，見 [LICENSE](./LICENSE)。
 
-# For macOS
-python3 scripts/debugging_monitor.py /dev/cu.usbmodem2101
-```
-
-Minor adjustments may be required for Windows.
-
----
-
-## Internals
-
-CrossPoint Reader is pretty aggressive about caching data down to the SD card to minimise RAM usage. The ESP32-C3 only has ~380KB of usable RAM, so we have to be careful. A lot of the decisions made in the design of the firmware were based on this constraint.
-
-### Data caching
-
-The first time chapters of a book are loaded, they are cached to the SD card. Subsequent loads are served from the
-cache. This cache directory exists at `.crosspoint` on the SD card. The structure is as follows:
-
-```text
-.crosspoint/
-├── epub_<hash>/         # one directory per book, named by content hash
-│   ├── progress.bin     # reading position (chapter, page, etc.)
-│   ├── cover.bmp        # generated cover image
-│   ├── book.bin         # metadata: title, author, spine, TOC
-│   ├── css_rules.cache  # parsed CSS rule cache
-│   ├── img_*            # rendered image cache files
-│   └── sections/        # per-chapter layout cache
-│       ├── 0.bin
-│       ├── 1.bin
-│       └── ...
-├── settings.json        # device settings
-├── state.json           # resume/runtime state
-└── recent.json          # recent books list
-```
-
-Removing `/.crosspoint` clears all cached metadata and forces a full regeneration on next open. Book deletes, overwrites, and moves done through the firmware or web UI clear or re-key matching caches; manual SD-card edits may leave stale cache directories behind.
-
-For more details on the internal file structures, see the [file formats document](./docs/file-formats.md).
-
----
-
-## Contributing
-
-Contributions are welcome. If you're new to the codebase, start with the [contributing docs](./docs/contributing/README.md). For things to work on, check the [ideas discussion board](https://github.com/crosspoint-reader/crosspoint-reader/discussions/categories/ideas) — leave a comment before starting so we don't duplicate effort.
-
-Everyone here is a volunteer, so please be respectful and patient. For governance and community expectations, see [GOVERNANCE.md](./GOVERNANCE.md).
-
----
-
-## Community forks
-
-One of the best things about open source is that anyone can take the code in a different direction. If you need something outside CrossPoint's [scope](./SCOPE.md), check out the community forks:
-
-- [CrossInk](https://github.com/uxjulia/CrossInk) — UX focused with minimal reading stats and broader customizations for the reading experience.
-
-- [papyrix-reader](https://github.com/bigbag/papyrix-reader) — Adds FB2 and MD format support. Actively maintained with Arabic script support. Custom themes.
-
-- [inx](https://github.com/obijuankenobiii/inx) — Completely reimagines the user interface with tabbed navigation.
-
-- [Witch(hunt) Reader](https://github.com/jpirnay/witchhunt-reader) — More faithful CSS styling and background work for slightly snappier interaction. Weather information panel. Markdown support.
-
-**Note:** Many of these features will make their way into CrossPoint over time. Each project chooses its own priorities and tradeoffs.
-
-Want to build your own device? Be sure to check out the [Silkscreen](https://silkscreenreader.com) project or [OnePage Reader](https://github.com/MoveCall/onepage-reader).
-
----
-
-CrossPoint Reader is **not affiliated with Xteink or any device manufacturer**.
+這個版本的基礎是 [CrossPoint Reader](https://github.com/crosspoint-reader/crosspoint-reader)，由它的社群開發與維護；提交歷史裡保留了每一位上游作者的署名。這個倉是獨立維護的修改版，不是上游的官方版本，問題請不要回報給上游。

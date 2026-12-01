@@ -486,6 +486,43 @@ static AlignedMemRect screenRectToAlignedMemRect(GfxRenderer::Orientation orient
 
 enum class TextRotation { None, Rotated90CW };
 
+// In text set on its side to be read top to bottom, the characters that stand upright: CJK
+// ideographs, kana, bopomofo, hangul, the full-width forms, and symbols such as circled numbers.
+// Brackets, dashes and the wave dash keep the turn of the line, which is the form they take in
+// vertical text.
+static bool isUprightInTurnedText(const uint32_t cp) {
+  // Circled and enclosed numbers and letters, box drawing, shapes, the miscellaneous symbols and dingbats.
+  if (cp >= 0x2460 && cp <= 0x27BF) return true;
+  if (cp < 0x2E80) return false;
+  if (cp >= 0x3008 && cp <= 0x3011) return false;  // 〈〉《》「」『』【】
+  if (cp >= 0x3014 && cp <= 0x301F) return false;  // 〔〕〖〗〘〙〚〛 and the wave dash
+  if (cp == 0x3030 || cp == 0x30A0 || cp == 0x30FC) return false;  // wavy dash, double hyphen, long vowel mark
+  if (cp <= 0x9FFF) return true;                    // radicals, CJK punctuation, kana, bopomofo, ideographs
+  if (cp >= 0xAC00 && cp <= 0xD7AF) return true;    // hangul
+  if (cp >= 0xF900 && cp <= 0xFAFF) return true;    // compatibility ideographs
+  if (cp >= 0x20000 && cp <= 0x3FFFF) return true;  // ideograph extensions
+  if (cp < 0xFF00 || cp > 0xFFEF) return false;
+  switch (cp) {  // full-width brackets, dashes and the tilde
+    case 0xFF08:
+    case 0xFF09:
+    case 0xFF0D:
+    case 0xFF3B:
+    case 0xFF3D:
+    case 0xFF3F:
+    case 0xFF5B:
+    case 0xFF5C:
+    case 0xFF5D:
+    case 0xFF5E:
+    case 0xFF5F:
+    case 0xFF60:
+    case 0xFF62:
+    case 0xFF63:
+      return false;
+    default:
+      return true;
+  }
+}
+
 // Shared glyph rendering logic for normal and rotated text.
 // Coordinate mapping and cursor advance direction are selected at compile time via the template parameter.
 // Render a glyph scaled by scaleNum/scaleDen: 1/2 for SUP/SUB, 3/4 for small caps.
@@ -856,6 +893,12 @@ void GfxRenderer::drawVisualText(const int fontId, const int resolvedFontId, con
       renderCharScaled(*this, font, cp, lastBaseX + dx, yPos + dy, black, style, 1, 2);
     } else if (isSmallCap) {
       renderCharScaled(*this, font, cp, lastBaseX, yPos, black, style, SMALL_CAPS_SCALE_NUM, SMALL_CAPS_SCALE_DEN);
+    } else if (cjkUprightInTurnedText && glyph && isUprightInTurnedText(cp)) {
+      // The cell of this character: as long as its advance, and as deep, from the top of the line.
+      // Turned back a quarter turn, the character's left edge lies along the cell's far side.
+      const int cell = fp4::toPixel(glyph->advanceX);
+      renderCharImpl<TextRotation::Rotated90CW>(*this, renderMode, font, cp, lastBaseX + dx,
+                                                yPos - getFontAscenderSize(resolvedFontId) + cell + dy, black, style);
     } else {
       renderCharImpl<TextRotation::None>(*this, renderMode, font, cp, lastBaseX + dx, yPos + dy, black, style);
     }
@@ -1526,7 +1569,8 @@ void GfxRenderer::drawIcon(const uint8_t bitmap[], const int x, const int y, con
 }
 
 bool GfxRenderer::drawBitmap(const Bitmap& bitmap, const int x, const int y, const int maxWidth, const int maxHeight,
-                             const float cropX, const float cropY, const bool whiteAsTransparent) const {
+                             const float cropX, const float cropY, const bool whiteAsTransparent,
+                             const bool skipCoveredSourcePixels) const {
   if (fontCacheManager_ && fontCacheManager_->isScanning()) return false;
   // For 1-bit bitmaps, use optimized 1-bit rendering path (no crop support for 1-bit)
   if (bitmap.is1Bit() && cropX == 0.0f && cropY == 0.0f) {
@@ -1576,6 +1620,25 @@ bool GfxRenderer::drawBitmap(const Bitmap& bitmap, const int x, const int y, con
   auto* outputRow = rowScratch.get();
   auto* rowBytes = rowScratch.get() + outputRowSize;
 
+  // The screen column of every source column of a scaled bitmap, worked out once: doing the
+  // floating-point scaling for every pixel is slow on a chip without a floating-point unit.
+  std::unique_ptr<int16_t[]> scaledScreenColumns;
+  if (isScaled) {
+    scaledScreenColumns = makeUniqueNoThrow<int16_t[]>(static_cast<size_t>(bitmap.getWidth()));
+    if (!scaledScreenColumns) {
+      LOG_ERR("GFX", "!! Failed to allocate BMP column table");
+      return false;
+    }
+    for (int bmpX = cropPixX; bmpX < bitmap.getWidth() - cropPixX; bmpX++) {
+      scaledScreenColumns[bmpX] = static_cast<int16_t>(static_cast<int>(std::floor((bmpX - cropPixX) * scale)) + x);
+    }
+  }
+
+  // With skipCoveredSourcePixels: the screen row painted last, so the further source rows that a
+  // scaled-down bitmap puts on that same screen row are left out.
+  const bool skipsCovered = skipCoveredSourcePixels && isScaled;
+  int lastPaintedScreenY = -1;  // screen rows painted are never negative
+
   for (int bmpY = 0; bmpY < (bitmap.getHeight() - cropPixY); bmpY++) {
     // The BMP's (0, 0) is the bottom-left corner (if the height is positive, top-left if negative).
     // Screen's (0, 0) is the top-left corner.
@@ -1607,12 +1670,15 @@ bool GfxRenderer::drawBitmap(const Bitmap& bitmap, const int x, const int y, con
       continue;
     }
 
+    if (skipsCovered) {
+      if (screenY == lastPaintedScreenY) continue;
+      lastPaintedScreenY = screenY;
+    }
+
     for (int bmpX = cropPixX; bmpX < bitmap.getWidth() - cropPixX; bmpX++) {
-      int screenX = bmpX - cropPixX;
-      if (isScaled) {
-        screenX = std::floor(screenX * scale);
-      }
-      screenX += x;  // the offset should not be scaled
+      // The offset is not scaled.
+      const int screenX = isScaled ? scaledScreenColumns[bmpX] : bmpX - cropPixX + x;
+      if (skipsCovered && bmpX > cropPixX && screenX == scaledScreenColumns[bmpX - 1]) continue;
       if (screenX >= getScreenWidth()) {
         break;
       }
@@ -1621,7 +1687,7 @@ bool GfxRenderer::drawBitmap(const Bitmap& bitmap, const int x, const int y, con
       }
 
       const uint8_t val = outputRow[bmpX / 4] >> (6 - ((bmpX * 2) % 8)) & 0x3;
-      if (whiteAsTransparent && val == 3) continue;
+      if (whiteAsTransparent && ((transparentTones >> val) & 1)) continue;
 
       if (renderMode == BW && val < 3) {
         drawPixel(screenX, screenY);

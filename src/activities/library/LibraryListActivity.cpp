@@ -40,9 +40,10 @@ int bottomCornerClearance() {
 
 constexpr unsigned long LONG_PRESS_MS = 1000;
 
-constexpr int RECENT_TAB = 0;
-constexpr int TITLE_TAB = 1;
-constexpr int AUTHOR_TAB = 2;
+constexpr int BOOKS_TAB = 0;
+constexpr int RECENT_TAB = 1;
+constexpr int TITLE_TAB = 2;
+constexpr int AUTHOR_TAB = 3;
 constexpr int TAB_SLOTS = AUTHOR_TAB + 1;
 
 constexpr bool isDescending(const library::SortOrder order) {
@@ -68,6 +69,7 @@ constexpr library::SortOrder orderForTab(const int tab, const uint8_t descending
 const char* tabLabelFor(const int tab) {
   if (tab == TITLE_TAB) return tr(STR_LIBRARY_TAB_TITLE);
   if (tab == AUTHOR_TAB) return tr(STR_LIBRARY_TAB_AUTHOR);
+  if (tab == BOOKS_TAB) return tr(STR_LIBRARY_TAB_BOOKS);
   return tr(STR_LIBRARY_TAB_RECENT);
 }
 
@@ -75,7 +77,7 @@ const char* tabLabelFor(const int tab) {
 
 LibraryListActivity::LibraryListActivity(GfxRenderer& renderer, MappedInputManager& mappedInput)
     : UiTabListActivity("Library", renderer, mappedInput, true) {
-  // Three short tab labels: a full-slot pill would stretch across a third of
+  // A few short tab labels: a full-slot pill would stretch across its share of
   // the screen, so cap it at the label plus padding (slots stay put).
   tabPillMaxPad = 16;
 }
@@ -112,6 +114,7 @@ void LibraryListActivity::onEnter() {
     LOG_ERR("LIB", "index was built without duplicate detection");
   }
   resolvePinned();
+  if (isShelfShown()) loadShelfAndResetList();
 
   // Entered while Confirm was still held (typical when launched from the home
   // menu): ignore its release, or we would open whatever sits at row 0.
@@ -243,7 +246,51 @@ void LibraryListActivity::openBookByPath(const std::string& path) {
   onSelectBook(path);
 }
 
+bool LibraryListActivity::isShelfShown() const {
+  return activeTabIndex == BOOKS_TAB && query.empty() && !degraded && index.isOpen();
+}
+
+void LibraryListActivity::loadShelfAndResetList() {
+  shelf.loadEntries(index);
+  auto& nav = activeNav();
+  nav.selected = 0;
+  nav.top = 0;
+}
+
+void LibraryListActivity::openShelfFolderOrBook(const int entry) {
+  if (entry < 0 || entry >= shelf.rowCount()) return;
+  if (shelf.isFolderOpen()) {
+    openBookByPath(shelf.filePath(entry));
+    return;
+  }
+  if (!shelf.isFolder(entry)) {
+    openBookByPath(shelf.entry(entry).path);
+    return;
+  }
+  app.clearTapFlash();
+  shelfEntriesNav = activeNav();
+  shelf.openFolder(index, entry);
+  shelfFolderTitle = shelf.openFolderEntry().name;
+  // Land on the file last read in this folder.
+  const int file = shelf.recentFilePosition();
+  auto& nav = activeNav();
+  nav.selected = file + 1;
+  nav.top = file;
+  nav.followOnBuild = true;
+  requestUpdate();
+}
+
+void LibraryListActivity::closeShelfFolderAndRestoreList() {
+  shelf.closeFolder();
+  activeNav() = shelfEntriesNav;
+  requestUpdate();
+}
+
 void LibraryListActivity::activateIndex(const int index) {
+  if (isShelfShown()) {
+    openShelfFolderOrBook(index);
+    return;
+  }
   if (groupsCollapsed) {
     expandGroup(index);
   } else {
@@ -258,7 +305,9 @@ void LibraryListActivity::activateIndex(const int index) {
 bool LibraryListActivity::deleteEligible() const { return !groupsCollapsed && (!query.empty() || !groupable()); }
 
 void LibraryListActivity::onRowLongPress(const int index) {
-  if (isRecentSort(sortOrder)) {
+  if (isShelfShown()) {
+    activateIndex(index);
+  } else if (isRecentSort(sortOrder)) {
     showRecentBookOptions(index);
   } else if (deleteEligible()) {
     promptDeleteBook(index);
@@ -357,6 +406,7 @@ void LibraryListActivity::resetAfterRebuild() {
   // Sort positions, group starts, and pinned rows all point into the old order.
   applyFilter();
   resolvePinned();
+  if (isShelfShown()) shelf.loadEntries(index);
   auto& nav = activeNav();
   const int count = listCount();
   if (count == 0) {
@@ -502,6 +552,7 @@ void LibraryListActivity::selectTab(const int index, const bool toggleIfActive) 
   applyFilter();
   activeTabIndex = index;
   refreshOverlap();
+  if (isShelfShown()) shelf.loadEntries(this->index);
   // Tab changes happen only while the bar owns focus. A tab's remembered row
   // must not pull focus back into the list after the switch.
   auto& nav = activeNav();
@@ -519,7 +570,7 @@ int LibraryListActivity::activeTab() const { return activeTabIndex; }
 const char* LibraryListActivity::tabLabel(const int index) const { return tabLabelFor(index); }
 
 fui::TabIndicator LibraryListActivity::tabIndicator(const int index) const {
-  if (index != activeTab()) return fui::TabIndicator::None;
+  if (index != activeTab() || index == BOOKS_TAB) return fui::TabIndicator::None;
   return isDescending(sortOrder) ? fui::TabIndicator::Down : fui::TabIndicator::Up;
 }
 
@@ -532,7 +583,10 @@ int LibraryListActivity::bookRowCount() const {
   return static_cast<int>(index.bookCount()) + (pinned > 0 ? pinned - overlapCount : 0);
 }
 
-int LibraryListActivity::listCount() const { return groupsCollapsed ? static_cast<int>(groupCount) : bookRowCount(); }
+int LibraryListActivity::listCount() const {
+  if (isShelfShown()) return shelf.rowCount();
+  return groupsCollapsed ? static_cast<int>(groupCount) : bookRowCount();
+}
 
 // Entry position on screen to row position in the sort order. Identity while
 // unfiltered and unpinned, so the shelf costs nothing when nothing is typed.
@@ -697,6 +751,8 @@ void LibraryListActivity::handleBackAction() {
     requestUpdate();
   } else if (groupsCollapsed) {
     restoreExpandedList();
+  } else if (isShelfShown() && shelf.isFolderOpen()) {
+    closeShelfFolderAndRestoreList();
   } else if (!tabsFocused() && !degraded) {
     // Keep the current list and viewport while returning focus to the tabs.
     nav.selected = 0;
@@ -773,7 +829,10 @@ bool LibraryListActivity::handleButtons() {
   // ActivityManager::loop() before any activity runs, so it cannot land in
   // the freshly opened confirmation and select its default.
   if (mappedInput.wasLongPressed(MappedInputManager::Button::Confirm, LONG_PRESS_MS)) {
-    if (tabsFocused()) {
+    if (isShelfShown()) {
+      // The shelf has no sort to flip and no row menu: a hold is a press.
+      if (!tabsFocused() && count > 0) activateIndex(selectedEntry());
+    } else if (tabsFocused()) {
       if (!degraded) toggleSortDirection();
     } else if (isRecentSort(sortOrder)) {
       showRecentBookOptions(selectedEntry());
@@ -843,7 +902,77 @@ void LibraryListActivity::navigateButtons() {
   });
 }
 
+void LibraryListActivity::buildShelfRows(UiScreen& screen) {
+  auto& nav = activeNav();
+  const int count = shelf.rowCount();
+  const bool folderOpen = shelf.isFolderOpen();
+
+  fui::ListProps props;
+  props.count = static_cast<uint16_t>(count);
+  props.action = ACTION_ROW;
+  props.inputMask = fui::InputTouch | fui::InputLongPress;
+  props.labelText = screen.theme().bodyText;
+  props.labelText.maxLines = 1;
+  props.rowGap = std::max<int16_t>(screen.theme().listRowGap, 6);
+  props.headerUnderline = false;
+  props.valueInset = 8;
+  syncTabListViewport(screen, props);
+
+  // Same reusable window as the flat list: titles hold the row label, authors the second line or
+  // the value at the right.
+  const size_t cap = static_cast<size_t>(nav.visibleRows > 0 ? nav.visibleRows : 1) + 1;
+  if (winTitles.size() < cap) winTitles.resize(cap);
+  if (winAuthors.size() < cap) winAuthors.resize(cap);
+  winItems.clear();
+  if (winItems.capacity() < cap) winItems.reserve(cap);
+
+  const int windowStart = static_cast<int>(props.topIndex);
+  const std::string recentFile = folderOpen ? shelf.openFolderEntry().recentFile : std::string();
+  int rows = 0;
+  for (int entry = windowStart; entry < count && rows < static_cast<int>(cap); entry++, rows++) {
+    std::string& label = winTitles[static_cast<size_t>(rows)];
+    std::string& detail = winAuthors[static_cast<size_t>(rows)];
+    detail.clear();
+    fui::ListItem item;
+    if (folderOpen) {
+      const std::string& fileName = shelf.file(entry).name;
+      label = LibraryBookShelf::withoutExtension(fileName);
+      item.icon = listIconFor(UITheme::getFileIcon(fileName), 32);
+      if (!recentFile.empty() && label == recentFile) item.value = tr(STR_LIBRARY_BOOK_READING);
+    } else {
+      const LibraryBookShelf::Entry& shelfEntry = shelf.entry(entry);
+      label = shelfEntry.name;
+      if (shelf.isFolder(entry)) {
+        if (!shelfEntry.recentFile.empty()) {
+          char lastRead[160];
+          snprintf(lastRead, sizeof(lastRead), tr(STR_LIBRARY_BOOK_LAST_READ_FORMAT), shelfEntry.recentFile.c_str());
+          detail = lastRead;
+        } else {
+          char files[32];
+          snprintf(files, sizeof(files), tr(STR_LIBRARY_BOOK_FILES_FORMAT), static_cast<int>(shelfEntry.fileCount));
+          detail = files;
+        }
+        item.subtitle = detail.c_str();
+      } else {
+        item.icon = listIconFor(UITheme::getFileIcon(shelfEntry.path), 32);
+      }
+    }
+    item.label = label.c_str();
+    item.actionValue = static_cast<int16_t>(entry);
+    winItems.push_back(item);
+  }
+
+  props.items = winItems.data();
+  props.itemsWindowFirst = static_cast<uint16_t>(windowStart);
+  props.itemsWindowCount = static_cast<uint16_t>(winItems.size());
+  screen.list(props);
+}
+
 void LibraryListActivity::buildRows(UiScreen& screen) {
+  if (isShelfShown()) {
+    buildShelfRows(screen);
+    return;
+  }
   auto& nav = activeNav();
   const int count = listCount();
   const bool authorGrouped = isAuthorSort(sortOrder);
@@ -1014,7 +1143,7 @@ void LibraryListActivity::buildScreen(UiScreen& screen) {
                   static_cast<int16_t>(bottomInset + metrics.buttonHintsHeight + readoutReserved), 0});
 
   if (!degraded) buildTabBar(screen);
-  if (bookRowCount() == 0) {
+  if ((isShelfShown() ? shelf.rowCount() : bookRowCount()) == 0) {
     const char* message = tr(STR_LIBRARY_NO_RESULTS);
     if (filterFailed) {
       message = tr(STR_LIBRARY_SEARCH_UNAVAILABLE);
@@ -1054,11 +1183,13 @@ void LibraryListActivity::drawPositionReadout() const {
 
 const char* LibraryListActivity::headerTitle() const {
   if (!headerSearchTitle.empty()) return headerSearchTitle.c_str();
+  if (isShelfShown() && shelf.isFolderOpen()) return shelfFolderTitle.c_str();
   return degraded ? tr(STR_LIBRARY_TITLE_UNSORTED) : tr(STR_LIBRARY);
 }
 
 void LibraryListActivity::drawHoldHelp() const {
-  if (mappedInput.hasTouch() || groupsCollapsed) return;
+  // The shelf has no hold actions to explain.
+  if (mappedInput.hasTouch() || groupsCollapsed || isShelfShown()) return;
   const char* help = nullptr;
   if (tabsFocused() && !degraded)
     help = tr(STR_LIBRARY_HOLD_SORT);
@@ -1090,7 +1221,8 @@ void LibraryListActivity::drawFooter() {
   drawPositionReadout();
   drawHoldHelp();
 
-  const bool backGoesHome = tabsFocused() && !groupsCollapsed && query.empty();
+  const bool shelfFolderOpen = isShelfShown() && shelf.isFolderOpen();
+  const bool backGoesHome = tabsFocused() && !groupsCollapsed && query.empty() && !shelfFolderOpen;
   const char* backLabel = backGoesHome ? tr(STR_HOME) : tr(STR_BACK);
   const char* confirmLabel = groupsCollapsed ? tr(STR_SELECT) : tr(STR_OPEN);
   const bool canSearch = tabsFocused() && !degraded;

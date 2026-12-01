@@ -21,6 +21,10 @@ class ReaderActivity : public Activity {
   std::atomic<bool> endOfBookOptionsReady{false};
   ReaderSession readerSession;
   std::atomic<bool> pageRendered{false};
+  // The page that will be rendered next is one the reader has not been shown yet: the first page
+  // after the book is opened, and the page after every page turn that went through. A repaint of the
+  // same page is not.
+  std::atomic<bool> pageShownIsNew{true};
   bool bookRemembered = false;
   void markPageRendered() { pageRendered.store(true, std::memory_order_release); }
   void rememberBookOnceRendered();
@@ -69,6 +73,8 @@ class ReaderActivity : public Activity {
   void clearEndOfBookOptionsIfNeeded();
   void disableFastInitialRefresh();
   void notePageTurn(bool forward, bool succeeded);
+  // Tells the reading log (util/ReadingLog.h) that a page was shown, once for each new page.
+  void noteNewPageShownInReadingLog();
   void flushReaderSession();
 
  public:

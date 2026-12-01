@@ -749,8 +749,8 @@ void CrossPointWebServer::handleStatus() const {
       doc["deviceId"] = hex;
     }
   }
-#if FREEINK_DEVICE_X4 || FREEINK_DEVICE_X3
-  doc["device"] = gpio.deviceIsX3() ? "X3" : "X4";
+#if FREEINK_DEVICE_X3
+  doc["device"] = "X3";
 #else
   doc["device"] = BoardConfig::ACTIVE.name;
 #endif

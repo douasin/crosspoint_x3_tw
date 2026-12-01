@@ -2,6 +2,7 @@
 
 #include <EpdFontFamily.h>
 #include <GfxRenderer.h>
+#include <HalStorage.h>
 #include <Logging.h>
 #include <SdCardFont.h>
 #include <SdCardFontRegistry.h>
@@ -28,8 +29,45 @@ int SdCardFontManager::computeFontId(uint32_t contentHash, const char* familyNam
   return id != 0 ? id : 1;  // 0 is reserved as "not found" sentinel
 }
 
+int SdCardFontManager::loadSupplementOf(const char* path, const char* familyName, const uint8_t pointSize,
+                                        GfxRenderer& renderer) {
+  static constexpr char FONT_SUFFIX[] = ".cpfont";
+  static constexpr char SUPPLEMENT_SUFFIX[] = "-sup.cpfont";
+  std::string supplementPath(path);
+  const size_t suffixLength = sizeof(FONT_SUFFIX) - 1;
+  if (supplementPath.size() <= suffixLength) return 0;
+  supplementPath.replace(supplementPath.size() - suffixLength, suffixLength, SUPPLEMENT_SUFFIX);
+  if (!Storage.exists(supplementPath.c_str())) return 0;
+
+  auto* supplement = new (std::nothrow) SdCardFont();
+  if (!supplement) {
+    LOG_ERR("SDMGR", "Failed to allocate SdCardFont for %s", supplementPath.c_str());
+    return 0;
+  }
+  if (!supplement->load(supplementPath.c_str())) {
+    LOG_ERR("SDMGR", "Failed to load %s", supplementPath.c_str());
+    delete supplement;
+    return 0;
+  }
+  const std::string supplementName = std::string(familyName) + SUPPLEMENT_SUFFIX;
+  const int fontId =
+      computeFontId(supplement->contentHash() ^ supplement->coverageHash(), supplementName.c_str(), pointSize);
+  if (renderer.getFontMap().count(fontId) != 0) {
+    LOG_ERR("SDMGR", "Font ID %d collides with existing font, skipping %s", fontId, supplementPath.c_str());
+    delete supplement;
+    return 0;
+  }
+  renderer.registerSdCardFont(fontId, supplement);
+  loaded_.push_back({supplement, fontId, 0});
+  renderer.insertFont(fontId, EpdFontFamily(pointSize, supplement->getEpdFont(0), supplement->getEpdFont(1),
+                                            supplement->getEpdFont(2), supplement->getEpdFont(3)));
+  LOG_INF("SDMGR", "Loaded supplement %s id=%d styles=%u", supplementPath.c_str(), fontId, supplement->styleCount());
+  return fontId;
+}
+
 int SdCardFontManager::loadFile(const SdCardFontFamilyInfo& family, const SdCardFontFileInfo& file,
-                                GfxRenderer& renderer, const int fontIdOverride, const EpdFontFamily* glyphFallback) {
+                                GfxRenderer& renderer, const int fontIdOverride, const EpdFontFamily* glyphFallback,
+                                const bool withSupplement) {
   char path[SdCardFontFamilyInfo::PATH_BUFFER_SIZE];
   if (!family.filePath(file, path, sizeof(path))) {
     LOG_ERR("SDMGR", "Font path too long in family %s", family.name.c_str());
@@ -49,22 +87,36 @@ int SdCardFontManager::loadFile(const SdCardFontFamilyInfo& family, const SdCard
   }
 
   const char* familyName = family.name.c_str();
-  int fontId = fontIdOverride != 0 ? fontIdOverride : computeFontId(font->contentHash(), familyName, file.pointSize);
+  // The supplement comes first: what it holds is part of this font's id, so that pages laid out
+  // with one supplement are not taken for pages laid out with another, or with none.
+  const int supplementFontId = withSupplement ? loadSupplementOf(path, familyName, file.pointSize, renderer) : 0;
+  SdCardFont* supplement = supplementFontId != 0 ? loaded_.back().font : nullptr;
+  uint32_t idSeed = font->contentHash();
+  if (supplement) idSeed ^= (supplement->contentHash() ^ supplement->coverageHash()) * 0x9E3779B1u;
+  int fontId = fontIdOverride != 0 ? fontIdOverride : computeFontId(idSeed, familyName, file.pointSize);
   // Guard against collision with built-in font IDs (astronomically unlikely
   // with FNV-1a hashes, but provides a safety net)
   if (renderer.getFontMap().count(fontId) != 0) {
     LOG_ERR("SDMGR", "Font ID %d collides with existing font, skipping %s", fontId, path);
     delete font;
+    if (supplementFontId != 0) unloadFont(renderer, supplementFontId);
     return 0;
   }
   renderer.registerSdCardFont(fontId, font);
-  loaded_.push_back({font, fontId, file.pointSize});
+  // The font goes in before its supplement: the first entry is the font a search without a size finds.
+  loaded_.insert(loaded_.end() - (supplement ? 1 : 0), {font, fontId, file.pointSize, supplementFontId});
 
   LOG_DBG("SDMGR", "Loaded %s size=%u id=%d styles=%u", path, file.pointSize, fontId, font->styleCount());
 
   EpdFontFamily fontFamily(file.pointSize, font->getEpdFont(0), font->getEpdFont(1), font->getEpdFont(2),
                            font->getEpdFont(3));
-  fontFamily.setGlyphFallback(glyphFallback);
+  if (supplement) {
+    // The family in the renderer's map stays where it is for as long as it is registered.
+    fontFamily.setGlyphSupplement(&renderer.getFontMap().at(supplementFontId));
+    font->setSupplement(supplement);
+  } else {
+    fontFamily.setGlyphFallback(glyphFallback);
+  }
   renderer.insertFont(fontId, fontFamily);
   return fontId;
 }
@@ -81,7 +133,8 @@ bool SdCardFontManager::loadFamily(const SdCardFontFamilyInfo& family, GfxRender
     return false;
   }
 
-  if (loadFile(family, *selected, renderer) == 0) {
+  // The size the book's text is set in is the one that gets its supplement.
+  if (loadFile(family, *selected, renderer, 0, nullptr, true) == 0) {
     return false;
   }
 
@@ -106,16 +159,32 @@ bool SdCardFontManager::loadFamilyVariant(const SdCardFontFamilyInfo& family, Gf
                                           const uint8_t pointSize, const int fontId,
                                           const EpdFontFamily* glyphFallback) {
   const SdCardFontFileInfo* file = family.findFile(pointSize);
-  return file && loadFile(family, *file, renderer, fontId, glyphFallback) != 0;
+  // A variant that has no fallback of its own is another size of the book's text (headings and
+  // the like), and gets its supplement as the text's own size does.
+  return file && loadFile(family, *file, renderer, fontId, glyphFallback, glyphFallback == nullptr) != 0;
 }
 
 void SdCardFontManager::unloadFont(GfxRenderer& renderer, const int fontId) {
   for (auto it = loaded_.begin(); it != loaded_.end(); ++it) {
     if (it->fontId != fontId) continue;
+    const int supplementFontId = it->supplementFontId;
     renderer.removeFont(fontId);
     delete it->font;
     loaded_.erase(it);
+    if (supplementFontId != 0) unloadFont(renderer, supplementFontId);
     return;
+  }
+}
+
+void SdCardFontManager::unloadSupplements(GfxRenderer& renderer) {
+  // A supplement's entry comes right after its font's, so removing it leaves the entries before it in place.
+  for (size_t i = 0; i < loaded_.size(); ++i) {
+    const int supplementFontId = loaded_[i].supplementFontId;
+    if (supplementFontId == 0) continue;
+    loaded_[i].font->setSupplement(nullptr);
+    loaded_[i].supplementFontId = 0;
+    renderer.clearGlyphSupplementOf(loaded_[i].fontId);
+    unloadFont(renderer, supplementFontId);
   }
 }
 

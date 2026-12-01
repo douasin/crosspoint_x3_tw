@@ -51,6 +51,15 @@ class GfxRenderer {
   HalDisplay& display;
   RenderMode renderMode;
   mutable bool absoluteGrayPlanes = false;
+  // The tones drawBitmap leaves out when asked to keep what is under the bitmap: bit n is the tone
+  // of value n (0 black, 1 dark gray, 2 light gray, 3 white).
+  uint8_t transparentTones = WHITE_TONE_ONLY;
+  // While set, drawText draws the characters that stand upright in vertical text (CJK ideographs,
+  // kana and the like) a quarter turn back, each within the cell its advance gives it. It is for
+  // text drawn with the screen turned a quarter turn clockwise, so that it reads top to bottom.
+  bool cjkUprightInTurnedText = false;
+  bool quarterTurned = false;
+  Orientation orientationBeforeQuarterTurn = Portrait;
   bool ditherImagesInBw = false;
   Orientation orientation;
   bool fadingFix;
@@ -153,6 +162,12 @@ class GfxRenderer {
   void removeFont(int fontId) {
     fontMap.erase(fontId);
     sdCardFonts_.erase(fontId);
+  }
+  // The font no longer looks in a supplement for the code points it lacks. Call before the
+  // supplement's own font is removed.
+  void clearGlyphSupplementOf(const int fontId) {
+    const auto font = fontMap.find(fontId);
+    if (font != fontMap.end()) font->second.setGlyphSupplement(nullptr);
   }
   void setFontCacheManager(FontCacheManager* m) { fontCacheManager_ = m; }
   FontCacheManager* getFontCacheManager() const { return fontCacheManager_; }
@@ -309,8 +324,11 @@ class GfxRenderer {
                        bool roundBottomLeft, bool roundBottomRight, Color color) const;
   void drawImage(const uint8_t bitmap[], int x, int y, int width, int height) const;
   void drawIcon(const uint8_t bitmap[], int x, int y, int size) const;
+  // skipCoveredSourcePixels: when the bitmap is scaled down, paint each screen pixel from one source
+  // pixel only instead of from every source pixel that lands on it. Faster, and dark pixels no longer
+  // pile up on one screen pixel.
   bool drawBitmap(const Bitmap& bitmap, int x, int y, int maxWidth, int maxHeight, float cropX = 0, float cropY = 0,
-                  bool whiteAsTransparent = false) const;
+                  bool whiteAsTransparent = false, bool skipCoveredSourcePixels = false) const;
   bool drawBitmap1Bit(const Bitmap& bitmap, int x, int y, int maxWidth, int maxHeight) const;
   // Counter-invert content images in the logical framebuffer so output-level
   // dark mode leaves their original polarity unchanged.
@@ -422,6 +440,40 @@ class GfxRenderer {
 
   // Grayscale functions
   void setRenderMode(RenderMode mode);
+  static constexpr uint8_t WHITE_TONE_ONLY = 1 << 3;
+  // Sets the tones a bitmap drawn with whiteAsTransparent leaves out; see transparentTones.
+  void setTransparentTones(const uint8_t tones) { transparentTones = tones; }
+  // See cjkUprightInTurnedText.
+  void setCjkUprightInTurnedText(const bool upright) { cjkUprightInTurnedText = upright; }
+  // From beginQuarterTurnClockwise to endQuarterTurn, what is drawn appears a quarter turn clockwise
+  // and the characters that stand upright in vertical text are turned back. What has to stand
+  // upright itself (an image) finds here the orientation to draw in.
+  void beginQuarterTurnClockwise() {
+    orientationBeforeQuarterTurn = orientation;
+    quarterTurned = true;
+    orientation = quarterTurnClockwiseOf(orientation);
+    cjkUprightInTurnedText = true;
+  }
+  void endQuarterTurn() {
+    cjkUprightInTurnedText = false;
+    orientation = orientationBeforeQuarterTurn;
+    quarterTurned = false;
+  }
+  bool isQuarterTurned() const { return quarterTurned; }
+  Orientation getOrientationBeforeQuarterTurn() const { return orientationBeforeQuarterTurn; }
+  // The orientation in which what is drawn appears a quarter turn clockwise from `orientation`.
+  static Orientation quarterTurnClockwiseOf(const Orientation orientation) {
+    switch (orientation) {
+      case Portrait:
+        return LandscapeCounterClockwise;
+      case LandscapeCounterClockwise:
+        return PortraitInverted;
+      case PortraitInverted:
+        return LandscapeClockwise;
+      default:
+        return Portrait;
+    }
+  }
   RenderMode getRenderMode() const { return renderMode; }
   // Settle the full frame after displaying the B/W base and before writing
   // the grayscale planes (no-op on X4).

@@ -20,6 +20,7 @@
 #include "ReaderLineSpacing.h"
 #include "activities/settings/SettingsActivity.h"
 #include "components/UITheme.h"
+#include "sync/LibrarySyncStore.h"
 #include "util/DictionaryRegistry.h"
 #include "util/SlideSwitch.h"
 
@@ -224,6 +225,10 @@ inline std::vector<ShortPowerButtonOption> shortPowerButtonOptions() {
     options.push_back({StrId::STR_BOOKMARK_OPTION, CrossPointSettings::PWR_BOOKMARK});
     options.push_back({StrId::STR_KOSYNC, CrossPointSettings::PWR_SYNC});
     options.push_back({StrId::STR_READER_MENU, CrossPointSettings::PWR_READER_MENU});
+  }
+  // Offered once the device holds an invoice carrier code.
+  if (!LIBRARY_SYNC.invoiceCarrier.empty()) {
+    options.push_back({StrId::STR_INVOICE_CARRIER, CrossPointSettings::PWR_INVOICE_CARRIER});
   }
   return options;
 }

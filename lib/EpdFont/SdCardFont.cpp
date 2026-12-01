@@ -592,6 +592,12 @@ void SdCardFont::applyGlyphMissCallback(uint8_t styleIdx) {
   s.stubData.shapeHandler = s.shaper ? &SdCardFont::onShape : nullptr;
 }
 
+bool SdCardFont::isCodepointCovered(const uint32_t codepoint, const uint8_t style) {
+  const PerStyle& s = styleData(resolveStyle(style));
+  if (!s.fullIntervals && !s.bmpIntervals) return false;  // coverage index freed/never loaded
+  return findGlobalGlyphIndex(s, codepoint) >= 0;
+}
+
 bool SdCardFont::onCoverageQuery(void* ctx, const uint32_t codepoint) {
   const auto* octx = static_cast<OverflowContext*>(ctx);
   const PerStyle& s = octx->self->styleData(octx->styleIdx);
@@ -882,6 +888,10 @@ bool SdCardFont::load(const char* path) {
         file.close();
         freeAll();
         return false;
+      }
+      // FNV-1a over the bounds of every interval: which code points the file holds.
+      for (const uint32_t bound : {iv.first, iv.last}) {
+        coverageHash_ = (coverageHash_ ^ bound) * 16777619u;
       }
       const uint32_t span = iv.last - iv.first + 1;
       const bool overlapsPrev = (j > 0 && iv.first <= prevLast);
@@ -1809,6 +1819,8 @@ int SdCardFont::fetchAdvancesForCodepoints(uint32_t* codepoints, uint32_t cpCoun
       if (advanceTableLookup(si, cp, nullptr)) continue;  // already cached
       int32_t idx = findGlobalGlyphIndex(s, cp);
       if (idx < 0) {
+        // The supplement has it: no width is cached here, and the caller takes it from the glyph.
+        if (supplement_ && supplement_->isCodepointCovered(cp, si)) continue;
         if (replacementIdx < 0) {
           missedThisStyle++;
           continue;

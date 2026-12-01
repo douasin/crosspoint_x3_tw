@@ -68,6 +68,11 @@ bool FontCacheManager::prewarmCache(int fontId, const char* utf8Text, uint8_t st
     int missed = it->second->prewarm(utf8Text, styleMask, /*metadataOnly=*/false, /*loadKernLig=*/true, accumulate);
     if (missed > 0) {
       LOG_DBG("FCM", "prewarmCache(SD): %d glyph(s) not found (styleMask=0x%02X)", missed, styleMask);
+      // Only now is the font's supplement read, for the same text and in one pass: text the font
+      // holds in full never touches it.
+      if (SdCardFont* supplement = it->second->supplement()) {
+        supplement->prewarm(utf8Text, styleMask, /*metadataOnly=*/false, /*loadKernLig=*/false, accumulate);
+      }
     }
     return true;
   }

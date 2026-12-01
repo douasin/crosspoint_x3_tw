@@ -1747,6 +1747,9 @@ void XMLCALL ChapterHtmlSlimParser::startElement(void* userData, const XML_Char*
 
               if (gotDimensions) {
                 LOG_DBG("EHP", "Image dimensions: %dx%d", dims.width, dims.height);
+                // On a page drawn a quarter turn clockwise the image stands upright, so along the
+                // lines it takes its height and across them its width: it is sized as that box.
+                if (self->pageDrawnQuarterTurned) std::swap(dims.width, dims.height);
 
                 int displayWidth = 0;
                 int displayHeight = 0;
@@ -1908,8 +1911,11 @@ void XMLCALL ChapterHtmlSlimParser::startElement(void* userData, const XML_Char*
                 }
                 self->currentPageNextY += imageMarginTop;
 
-                auto imageBlock =
-                    makeUniqueNoThrow<ImageBlock>(cachedImagePath, resolvedPath, displayWidth, displayHeight);
+                // The block holds the size the image is drawn at, standing upright; on a turned page
+                // that is the laid out box with its sides changed round again.
+                auto imageBlock = makeUniqueNoThrow<ImageBlock>(
+                    cachedImagePath, resolvedPath, self->pageDrawnQuarterTurned ? displayHeight : displayWidth,
+                    self->pageDrawnQuarterTurned ? displayWidth : displayHeight);
                 if (!imageBlock) {
                   LOG_ERR("EHP", "Failed to create ImageBlock");
                   self->layoutOom = true;

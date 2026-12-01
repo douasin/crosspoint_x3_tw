@@ -625,6 +625,27 @@ The owner terms include Reserved Font Name MaruBuri.
 Full terms: see the shared OFL 1.1 section at the end of this file.
 
 ========================================================================
+Noto Sans CJK TC (Light, DemiLight, Regular and Bold)
+Source: https://raw.githubusercontent.com/notofonts/noto-cjk/165c01b46ea533872e002e0785ff17e44f6d97d8/LICENSE
+========================================================================
+
+A subset of these fonts is built into the UI fonts
+(lib/EpdFont/builtinFonts/ubuntu_*.h): the characters used by the
+Traditional Chinese translation, Light for the regular UI weight and
+DemiLight for the bold UI weight. A few characters from Regular and Bold
+are built into the 18-point reading font
+(lib/EpdFont/builtinFonts/notosans_18_*.h): those of the Traditional
+Chinese value readout that a slider dialog draws with that font.
+
+© 2014-2021 Adobe (http://www.adobe.com/).
+
+This Font Software is licensed under the SIL Open Font License, Version 1.1.
+This license is also available with a FAQ at:
+http://scripts.sil.org/OFL
+
+Full terms: see the shared OFL 1.1 section at the end of this file.
+
+========================================================================
 NotoSansCJKJP
 Source: https://raw.githubusercontent.com/notofonts/noto-cjk/165c01b46ea533872e002e0785ff17e44f6d97d8/LICENSE
 ========================================================================

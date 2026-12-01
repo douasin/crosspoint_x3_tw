@@ -51,6 +51,8 @@ class MappedInputManager {
   // current action remains available for immediate Home cancellation.
   void update(bool deferHomeButtonAction = false) const;
   bool powerSleepClick() const { return powerSleepFrame; }
+  // True for the one update in which a power click asked for the invoice carrier barcode.
+  bool powerInvoiceCarrierClick() const { return powerInvoiceCarrierFrame; }
   bool wasPowerSingleClick() const {
     return powerSingleClickFrame || (wasReleased(Button::Power) && wasShortPowerReleased());
   }
@@ -58,6 +60,7 @@ class MappedInputManager {
     powerButtonClickInput.reset();
     powerSingleClickFrame = false;
     powerSleepFrame = false;
+    powerInvoiceCarrierFrame = false;
     deferredPowerSleepFrame = false;
   }
   bool isPowerHeld() const {
@@ -189,6 +192,7 @@ class MappedInputManager {
   mutable PowerButtonClickInput powerButtonClickInput;
   mutable bool powerSingleClickFrame = false;
   mutable bool powerSleepFrame = false;
+  mutable bool powerInvoiceCarrierFrame = false;
   mutable bool deferredPowerSleepFrame = false;
   mutable HomeButtonAction homeAction = HomeButtonAction::Ignore;
   mutable HomeButtonAction deferredHomeAction = HomeButtonAction::Ignore;

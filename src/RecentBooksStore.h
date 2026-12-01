@@ -10,6 +10,9 @@ struct RecentBook {
   std::string title;
   std::string author;
   std::string coverBmpPath;
+  // Where the reading stopped, as text for a book card, for a book that names its places; empty
+  // otherwise. Filled in by the screen that shows the card, not stored.
+  std::string place;
 };
 
 class RecentBooksStore : public PersistableStore<RecentBooksStore> {

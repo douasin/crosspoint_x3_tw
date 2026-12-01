@@ -290,7 +290,9 @@ void LyraTheme::drawRecentBookCover(GfxRenderer& renderer, Rect rect, const std:
     constexpr int barHeight = 4;
     const bool showProgress =
         progress >= 0 && textWidth >= renderer.getTextWidth(UI_10_FONT_ID, "100%", EpdFontFamily::BOLD);
-    const int progressHeight = showProgress ? progressGap + smallLineHeight + barGap + barHeight : 0;
+    // A book that names its places shows the place as a line of text, above the percentage when there is one.
+    const int placeHeight = book.place.empty() ? 0 : progressGap + smallLineHeight;
+    const int progressHeight = placeHeight + (showProgress ? progressGap + smallLineHeight + barGap + barHeight : 0);
     const int totalBlockHeight = titleBlockHeight + authorHeight + progressHeight;
     int titleY = tileY + tileHeight / 2 - totalBlockHeight / 2;
     const int textX = tileX + hPaddingInSelection + coverWidth + LyraMetrics::values.verticalSpacing;
@@ -302,6 +304,10 @@ void LyraTheme::drawRecentBookCover(GfxRenderer& renderer, Rect rect, const std:
       titleY += smallLineHeight / 2;
       renderer.drawText(UI_10_FONT_ID, textX, titleY, author.c_str(), true);
       titleY += smallLineHeight;
+    }
+    if (!book.place.empty()) {
+      renderer.drawText(UI_10_FONT_ID, textX, titleY + progressGap, book.place.c_str(), true, EpdFontFamily::BOLD);
+      titleY += placeHeight;
     }
     if (showProgress) {
       const int progressY = titleY + progressGap;

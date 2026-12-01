@@ -15,6 +15,10 @@ class SleepActivity final : public Activity {
  private:
   void renderDefaultSleepScreen() const;
   void renderCustomSleepScreen() const;
+  // Goes through the sleep images in their order of choice (the one fixed for every sleep, then the
+  // images of the time slot that applies now, then the general ones) and hands each to
+  // `renderImageAt` until one is drawn. False when none was.
+  bool renderFirstUsableSleepImage(bool (SleepActivity::*renderImageAt)(const std::string&) const) const;
   bool renderCustomSleepBmp(const std::string& path) const;
   void renderCoverSleepScreen() const;
   void renderBitmapSleepScreen(const Bitmap& bitmap, bool preserveBackground = false) const;

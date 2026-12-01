@@ -3,17 +3,59 @@
 #include <Epub.h>
 #include <FsHelpers.h>
 #include <HalStorage.h>
+#include <I18n.h>
 #include <Logging.h>
 #include <Memory.h>
 #include <Xtc.h>
 
 #include <algorithm>
+#include <cstdio>
+
+#include "util/ReadingDisplay.h"
 
 namespace {
 uint32_t readLe32(const uint8_t* p) {
   return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
 }
 }  // namespace
+
+std::string folderNameOfBookAt(const std::string& path) {
+  const size_t slash = path.find_last_of('/');
+  if (slash == std::string::npos || slash == 0) return {};
+  const size_t before = path.find_last_of('/', slash - 1);
+  return path.substr(before == std::string::npos ? 0 : before + 1, slash - (before == std::string::npos ? 0 : before + 1));
+}
+
+std::string loadBookPlace(const std::string& path) {
+  const reading_display::Kind kind = reading_display::kindOfBookAt(path);
+  if (kind == reading_display::Kind::None || !FsHelpers::hasReflowableBookExtension(path)) return {};
+  // Metadata objects exceed the stack budget.
+  auto epub = makeUniqueNoThrow<Epub>(path, "/.crosspoint");
+  if (!epub) {
+    LOG_ERR("HOME", "OOM: place metadata");
+    return {};
+  }
+  uint8_t data[10]{};
+  HalFile file;
+  if (!Storage.openFileForRead("HOME", epub->getCachePath() + "/progress.bin", file)) return {};
+  const int size = file.read(data, sizeof(data));
+  file.close();
+  if (size != 4 && size != 6 && size != 10) return {};
+  if (!epub->load(false, true)) return {};
+  const int spine = data[0] | (data[1] << 8);
+  const int tocIndex = spine < epub->getSpineItemsCount() ? epub->getTocIndexForSpineIndex(spine) : -1;
+  const int fileNumber = reading_display::leadingNumberOfFileAt(path);
+  char place[64] = "";
+  if (kind == reading_display::Kind::Chapter) {
+    // The file's name starts with the number of its first chapter.
+    if (tocIndex != -1) snprintf(place, sizeof(place), tr(STR_BOOK_CARD_PLACE_CHAPTER_FORMAT), fileNumber + tocIndex);
+  } else if (tocIndex != -1) {
+    snprintf(place, sizeof(place), tr(STR_BOOK_CARD_PLACE_VOLUME_CHAPTER_FORMAT), fileNumber, tocIndex + 1);
+  } else {
+    snprintf(place, sizeof(place), tr(STR_BOOK_CARD_PLACE_VOLUME_FORMAT), fileNumber);
+  }
+  return place;
+}
 
 int loadBookProgress(const std::string& path) {
   uint8_t data[10]{};

@@ -41,6 +41,9 @@ class SdCardFontSystem {
   /// Settings previews can defer retries so the displayed family list stays stable.
   void ensureLoaded(GfxRenderer& renderer, bool retryUnavailable = true);
 
+  // Frees the memory of the reading fonts' supplement files; see SdCardFontManager::unloadSupplements.
+  void unloadFontSupplements(GfxRenderer& renderer) { manager_.unloadSupplements(renderer); }
+
   static bool supportsUiFont(const SdCardFontFamilyInfo& family);
 
   /// Bind the UI font to an installed family or the built-ins (empty name).

@@ -97,12 +97,37 @@ std::unique_ptr<PageLine> PageLine::deserialize(HalFile& file) {
   return line;
 }
 
+namespace {
+// While the page is drawn a quarter turn clockwise, an image is drawn with the turn undone, so that
+// it stands upright. Its place on the turned page is (turnedX, turnedY); there it takes the block's
+// height along x and the block's width along y. On the screen as it was before the turn, x runs
+// leftwards from the right edge with the turned y, and y runs down with the turned x.
+template <typename Draw>
+void drawImageUprightAt(GfxRenderer& renderer, const ImageBlock& block, const int turnedX, const int turnedY,
+                        const Draw& draw) {
+  const GfxRenderer::Orientation turned = renderer.getOrientation();
+  renderer.setOrientation(renderer.getOrientationBeforeQuarterTurn());
+  draw(renderer.getScreenWidth() - turnedY - block.getWidth(), turnedX);
+  renderer.setOrientation(turned);
+}
+}  // namespace
+
 void PageImage::render(GfxRenderer& renderer, const int fontId, const int xOffset, const int yOffset) {
   // Images don't use fontId or text rendering
+  if (renderer.isQuarterTurned()) {
+    drawImageUprightAt(renderer, *imageBlock, xPos + xOffset, yPos + yOffset,
+                       [&](const int x, const int y) { imageBlock->render(renderer, x, y); });
+    return;
+  }
   imageBlock->render(renderer, xPos + xOffset, yPos + yOffset);
 }
 
 void PageImage::renderPlaceholder(GfxRenderer& renderer, const int xOffset, const int yOffset) const {
+  if (renderer.isQuarterTurned()) {
+    drawImageUprightAt(renderer, *imageBlock, xPos + xOffset, yPos + yOffset,
+                       [&](const int x, const int y) { imageBlock->renderPlaceholder(renderer, x, y); });
+    return;
+  }
   imageBlock->renderPlaceholder(renderer, xPos + xOffset, yPos + yOffset);
 }
 

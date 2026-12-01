@@ -66,7 +66,10 @@ const EpdFont* EpdFontFamily::fallbackFont(const Style style) const {
 }
 
 const EpdFont* EpdFontFamily::glyphFont(const uint32_t cp, const Style style) const {
-  return getFont(style)->fontForCodepoint(cp, fallbackFont(style));
+  const EpdFont* font = getFont(style);
+  const EpdFont* holder = font->fontForCodepoint(cp, fallbackFont(style));
+  // Neither the family nor its supplement holds it: the family draws its replacement glyph.
+  return !holder && fallbackIsSupplement ? font : holder;
 }
 
 const EpdGlyph* EpdFontFamily::getGlyphMetrics(const uint32_t cp, EpdGlyph& solidFallback, const Style style,

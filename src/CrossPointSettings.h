@@ -31,6 +31,8 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
     QUICK_RESUME = 6,
     TRANSPARENT_CUSTOM = 7,
     COVER_TRANSPARENT = 8,
+    // Asleep from a book: its cover over the current screen. Otherwise: a custom image over the current screen.
+    COVER_CUSTOM_TRANSPARENT = 9,
     SLEEP_SCREEN_MODE_COUNT
   };
   enum SLEEP_SCREEN_COVER_MODE { FIT = 0, CROP = 1, SLEEP_SCREEN_COVER_MODE_COUNT };
@@ -179,6 +181,7 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
     PWR_SYNC = 8,
     PWR_READER_MENU = 9,
     PWR_FRONTLIGHT = 10,
+    PWR_INVOICE_CARRIER = 11,
     SHORT_PWRBTN_COUNT
   };
 
@@ -266,6 +269,9 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   uint8_t sleepScreenCoverFilter = NO_FILTER;
   // Status bar settings
   uint8_t statusBarChapterPageCount = 1;
+  // For a book whose folder names its places (see util/ReadingDisplay.h): whether the page number is
+  // followed by the chapter's page total. Off keeps how much of the chapter is left unknown.
+  uint8_t statusBarChapterPageTotal = 0;
   uint8_t statusBarBookProgressPercentage = 1;
   uint8_t statusBarProgressBar = HIDE_PROGRESS;
   uint8_t statusBarProgressBarThickness = PROGRESS_BAR_NORMAL;
@@ -292,6 +298,8 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   uint8_t clockHasBeenSynced = 0;
   // Text rendering settings
   uint8_t extraParagraphSpacing = 1;
+  // Vertical writing in the EPUB reader: characters run top to bottom, lines right to left.
+  uint8_t readerVerticalWriting = 0;
   uint8_t paragraphIndentSpaces = 2;
   static constexpr uint8_t WORD_SPACING_MIN = 50;
   static constexpr uint8_t WORD_SPACING_MAX = 200;
@@ -364,8 +372,7 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   // The fading fix compensates the X4/X3 grayscale waveforms; other boards never get it.
   static bool fadingFixSupported() {
     const auto board = BoardConfig::ACTIVE.board;
-    return board == BoardConfig::Board::XteinkX4 || board == BoardConfig::Board::XteinkX3 ||
-           board == BoardConfig::Board::XteinkX3Uc8279;
+    return board == BoardConfig::Board::XteinkX3 || board == BoardConfig::Board::XteinkX3Uc8279;
   }
   // Power button return from footnotes (1 = enabled, 0 = disabled)
   uint8_t pwrBtnFootnoteBack = 1;

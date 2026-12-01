@@ -43,10 +43,18 @@ class EpdFontFamily {
   const EpdGlyph* getGlyphMetrics(uint32_t cp, EpdGlyph& solidFallback, Style style = REGULAR,
                                   const EpdFontData** glyphData = nullptr) const;
   void setGlyphFallback(const EpdFontFamily* fallback) { glyphFallback = fallback; }
+  // A supplement is looked in, like a fallback, for the code points this family lacks. Unlike a
+  // fallback it is a part of the same font kept in a second file: the family does not count as
+  // having a fallback (hasGlyphFallback), and a code point neither holds is still this family's
+  // to draw, as its replacement glyph.
+  void setGlyphSupplement(const EpdFontFamily* supplement) {
+    glyphFallback = supplement;
+    fallbackIsSupplement = supplement != nullptr;
+  }
 #if CROSSPOINT_VECTOR_FONTS
   void setGlyphLoadFailureFlag(const std::atomic<bool>* failure) { glyphLoadFailed = failure; }
 #endif
-  bool hasGlyphFallback() const { return glyphFallback != nullptr; }
+  bool hasGlyphFallback() const { return glyphFallback != nullptr && !fallbackIsSupplement; }
   /// Returns true if the resolved style's font can render `cp` directly
   /// (interval coverage only — see EpdFont::hasCodepoint).
   bool hasCodepoint(uint32_t cp, Style style = REGULAR) const;
@@ -63,6 +71,7 @@ class EpdFontFamily {
   const EpdFont* boldItalic;
   float sizeInPixels;
   const EpdFontFamily* glyphFallback = nullptr;
+  bool fallbackIsSupplement = false;
 #if CROSSPOINT_VECTOR_FONTS
   const std::atomic<bool>* glyphLoadFailed = nullptr;
 #endif

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Arduino.h>
+#include <BoardConfig.h>
 #include <InputManager.h>
 
 // Display SPI pins (custom pins for XteinkX4, not hardware SPI defaults)
@@ -49,17 +50,10 @@ class HalGPIO {
   bool capacitivePagePressed = false;
 
  public:
-  enum class DeviceType : uint8_t { X4, X3 };
-
- private:
-  DeviceType _deviceType = DeviceType::X4;
-
- public:
   HalGPIO() = default;
 
   // Inline device type helpers for cleaner downstream checks
-  inline bool deviceIsX3() const { return _deviceType == DeviceType::X3; }
-  inline bool deviceIsX4() const { return _deviceType == DeviceType::X4; }
+  inline bool deviceIsX3() const { return FREEINK_DEVICE_X3; }
   bool isXteinkDevice() const;
 
   // True when the board's page buttons sit on the left/right screen edges

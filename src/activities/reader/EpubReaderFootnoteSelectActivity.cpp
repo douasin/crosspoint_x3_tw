@@ -91,12 +91,18 @@ bool EpubReaderFootnoteSelectActivity::drawHighlightWithSnapshot() {
   if (footnoteLinks.empty()) return false;
   const PageLink* link = footnoteLinks[selected].link;
 
-  const int x = link->x + marginLeft;
-  const int y = link->y + marginTop;
+  // The marker's box on the screen. With vertical writing the page lies a quarter turn clockwise
+  // with its origin at the top right corner: along its lines is down the screen, across them is
+  // leftwards from the right edge.
+  const bool verticalWriting = SETTINGS.readerVerticalWriting;
+  const int x = verticalWriting ? renderer.getScreenWidth() - (link->y + marginTop) - link->height : link->x + marginLeft;
+  const int y = verticalWriting ? link->x + marginLeft : link->y + marginTop;
+  const int width = verticalWriting ? link->height : link->width;
+  const int height = verticalWriting ? link->width : link->height;
   int hx = x - 2;
   int hy = y - 2;
-  int hw = link->width + 4;
-  int hh = link->height + 4;
+  int hw = width + 4;
+  int hh = height + 4;
 
   if (hx < 0) {
     hw += hx;
@@ -117,8 +123,8 @@ bool EpubReaderFootnoteSelectActivity::drawHighlightWithSnapshot() {
   snapshotH = static_cast<int16_t>(hh);
   snapshotIdx = saved ? selected : -1;
 
-  renderer.fillRectDither(x, y, link->width, link->height, Color::LightGray, GfxRenderer::DitherMode::PreserveInk);
-  renderer.drawRect(x - 2, y - 2, link->width + 4, link->height + 4, true);
+  renderer.fillRectDither(x, y, width, height, Color::LightGray, GfxRenderer::DitherMode::PreserveInk);
+  renderer.drawRect(x - 2, y - 2, width + 4, height + 4, true);
   return saved;
 }
 
@@ -139,7 +145,11 @@ void EpubReaderFootnoteSelectActivity::render(RenderLock&&) {
 
   // Render the page underneath
   if (page) {
+    // With vertical writing the reader's page is drawn a quarter turn clockwise, and the margins
+    // are those of its top right corner.
+    if (SETTINGS.readerVerticalWriting) renderer.beginQuarterTurnClockwise();
     page->render(renderer, SETTINGS.getReaderFontId(), marginLeft, marginTop);
+    if (SETTINGS.readerVerticalWriting) renderer.endQuarterTurn();
   }
 
   if (!footnoteLinks.empty()) {

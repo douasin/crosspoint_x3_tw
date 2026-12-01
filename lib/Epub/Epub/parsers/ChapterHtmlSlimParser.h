@@ -58,6 +58,9 @@ class ChapterHtmlSlimParser {
   uint8_t paragraphIndentSpaces = 2;
   int8_t characterSpacing = 0;
   uint8_t wordSpacingPercent = 100;
+  // The page will be drawn a quarter turn clockwise, with its images standing upright: an image is
+  // laid out with its width and height changed round, which is the box it takes on the turned page.
+  bool pageDrawnQuarterTurned = false;
   uint8_t paragraphAlignment;
   uint16_t viewportWidth;
   uint16_t viewportHeight;
@@ -329,6 +332,7 @@ class ChapterHtmlSlimParser {
     wordSpacingPercent = wordPercent;
   }
   void setParagraphIndentSpaces(const uint8_t spaces) { paragraphIndentSpaces = spaces; }
+  void setPageDrawnQuarterTurned(const bool quarterTurned) { pageDrawnQuarterTurned = quarterTurned; }
 
   // One-shot parse: builds every page before returning (begin + step* + finish).
   bool parseAndBuildPages();

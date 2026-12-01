@@ -23,6 +23,11 @@ class SdCardFontManager {
   // one size's worth of memory. Returns true on success.
   bool loadFamily(const SdCardFontFamilyInfo& family, GfxRenderer& renderer, uint8_t pointSize);
 
+  // Unloads the supplement of every loaded font and frees its memory; the fonts themselves stay
+  // loaded, under the ids they have, and from then on lack the characters their supplements held.
+  // For screens that need the memory more than those characters; a reload brings them back.
+  void unloadSupplements(GfxRenderer& renderer);
+
   // Additively load the .cpfont of `family` at the exact physical `pointSize`
   // (used for size-matched CJK UI fallback alongside the reader-size font).
   // Does not unload anything. If a font of that size is already loaded its id
@@ -57,14 +62,22 @@ class SdCardFontManager {
   struct LoadedFont {
     SdCardFont* font;  // heap-allocated, owned
     int fontId;
+    // 0 for a supplement, so that a search by size finds only the font it belongs to.
     uint8_t size;
+    // The id of this font's supplement (its own entry in loaded_), or 0.
+    int supplementFontId = 0;
   };
+  // Loads the supplement of the font at `path` (<name>-sup.cpfont beside it), registers it and
+  // appends it to loaded_. Returns its id, or 0 when there is none or it could not be loaded.
+  int loadSupplementOf(const char* path, const char* familyName, uint8_t pointSize, GfxRenderer& renderer);
   static int computeFontId(uint32_t contentHash, const char* familyName, uint8_t pointSize);
 
   // Load+register one .cpfont of `family` and append it to loaded_.
   // Returns the font id, or 0 on failure (allocation, read, or id collision).
+  // With `withSupplement`, the font's supplement file is loaded too when there is one, the font
+  // looks in it for the code points it lacks, and the supplement's content is part of the font id.
   int loadFile(const SdCardFontFamilyInfo& family, const SdCardFontFileInfo& file, GfxRenderer& renderer,
-               int fontIdOverride = 0, const EpdFontFamily* glyphFallback = nullptr);
+               int fontIdOverride = 0, const EpdFontFamily* glyphFallback = nullptr, bool withSupplement = false);
 
   std::string loadedFamilyName_;
   uint8_t loadedPointSize_ = 0;

@@ -14,6 +14,7 @@
 #include "ChapterPosition.h"
 #include "ClipSelectionActivity.h"
 #include "EpubReaderMenuActivity.h"
+#include "util/ReadingDisplay.h"
 #include "LinkNoteTitle.h"
 #include "ProgressMapper.h"
 #include "ReaderActivity.h"
@@ -132,6 +133,12 @@ class EpubReaderActivity final : public ReaderActivity {
   // Chapter title shown in the status bar, cached per spine item.
   mutable int statusTitleSpine = -1;
   mutable std::string statusTitle;
+  // How this book's folder names its places (util/ReadingDisplay.h), read once; and the name of the
+  // current spine item's place, cached per spine item. The name is empty where the place has none.
+  mutable bool readingDisplayLoaded = false;
+  mutable reading_display::Kind readingDisplayKind = reading_display::Kind::None;
+  mutable int readingPlaceSpine = -1;
+  mutable std::string readingPlace;
 
   static constexpr int BUILD_PAGES_PER_CHUNK = 8;
   static constexpr int BACKGROUND_BUILD_PAGES_PER_TICK = 2;

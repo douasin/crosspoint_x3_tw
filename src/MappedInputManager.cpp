@@ -43,6 +43,7 @@ void MappedInputManager::update(const bool deferHomeButtonAction) const {
     }
   }
   powerSleepFrame = false;
+  powerInvoiceCarrierFrame = false;
   powerSingleClickFrame = false;
   const bool classifyPower =
       CrossPointSettings::hasPowerDoubleClick() && SETTINGS.doublePwrBtn != CrossPointSettings::IGNORE;
@@ -86,6 +87,9 @@ void MappedInputManager::update(const bool deferHomeButtonAction) const {
         case CrossPointSettings::PWR_FRONTLIGHT:
           homeAction = HomeButtonAction::ToggleFrontlight;
           break;
+        case CrossPointSettings::PWR_INVOICE_CARRIER:
+          powerInvoiceCarrierFrame = true;
+          break;
       }
     }
   } else {
@@ -103,6 +107,9 @@ void MappedInputManager::update(const bool deferHomeButtonAction) const {
         break;
       case CrossPointSettings::PWR_READER_MENU:
         homeAction = HomeButtonAction::ReaderMenu;
+        break;
+      case CrossPointSettings::PWR_INVOICE_CARRIER:
+        powerInvoiceCarrierFrame = true;
         break;
       default:
         break;

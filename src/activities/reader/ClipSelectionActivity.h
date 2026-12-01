@@ -29,7 +29,7 @@ class ClipSelectionActivity final : public Activity {
 
   ClipSelectionActivity(GfxRenderer& renderer, MappedInputManager& mappedInput,
                         std::vector<std::unique_ptr<Page>> pages, int marginLeft, int marginTop, int initialX = -1,
-                        int initialY = -1, Mode mode = Mode::Clip);
+                        int initialY = -1, Mode mode = Mode::Clip, bool pageDrawnQuarterTurned = false);
 
   // The definition viewer retains these pages until this child exits.
   ClipSelectionActivity(GfxRenderer& renderer, MappedInputManager& mappedInput,
@@ -103,6 +103,10 @@ class ClipSelectionActivity final : public Activity {
   const int initialX;
   const int initialY;
   const Mode mode;
+  // The pages are drawn a quarter turn clockwise (vertical writing): a line runs down the screen
+  // and the lines follow one another leftwards. `marginLeft` is then the distance from the top of
+  // the screen to where a line starts, `marginTop` the distance from the right edge to the first line.
+  const bool pageDrawnQuarterTurned;
   bool lookupAvailable = false;
   OptionPopup actionPopup;
   // ponytail: retain 16 button frames during refresh; increase only if overflow is observed.

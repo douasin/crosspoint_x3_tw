@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include "LibraryBookShelf.h"
 #include "RecentBooksStore.h"
 #include "activities/UiTabListActivity.h"
 #include "components/OptionPopup.h"
@@ -24,6 +25,11 @@
 // strip, 1..N = the books), which is what brings touch to rows and tabs. Titles
 // are truncated to one line by the widget — more books on the screen, even if
 // half a name is hidden.
+//
+// A fourth view, the Books tab, comes first: the same books arranged by the
+// folder they sit in (LibraryBookShelf), a folder opening into its files. It
+// has no sort order of its own and yields to the flat list while a search is
+// active.
 //
 // Only the visible window of rows is materialized per render (strings and
 // ListItems for at most one page). The ordinary shelf therefore keeps one page
@@ -115,6 +121,15 @@ class LibraryListActivity final : public UiTabListActivity {
   int groupForBook(int bookEntry) const;
   bool groupable() const;
 
+  // Books tab
+  // True while the list shows the shelf: the Books tab with no search active.
+  bool isShelfShown() const;
+  void loadShelfAndResetList();
+  // A folder row opens into its files; a file row opens the book.
+  void openShelfFolderOrBook(int entry);
+  void closeShelfFolderAndRestoreList();
+  void buildShelfRows(UiScreen& screen);
+
   // Screen building
   void buildHeader(UiScreen& screen);
   // Materializes ListItems and their strings for the visible window only.
@@ -147,8 +162,13 @@ class LibraryListActivity final : public UiTabListActivity {
   library::LibraryIndexFile index;
   int activeTabIndex = 0;
   library::SortOrder sortOrder = library::SortOrder::RecentDesc;
-  // One bit per tab; Recent starts descending (newest first).
-  uint8_t descendingTabs = 1u << 0;
+  // One bit per tab; Recent (tab 1) starts descending (newest first).
+  uint8_t descendingTabs = 1u << 1;
+  // The Books tab's content, and where the list of entries stood while a folder is open.
+  LibraryBookShelf shelf;
+  freeink::ui::ListNav shelfEntriesNav;
+  // Stable storage for the header title while a folder is open.
+  std::string shelfFolderTitle;
   // Set when the walk finished but the sort did not, so the screen can say the
   // order is discovery order rather than silently showing a wrong one.
   bool degraded = false;

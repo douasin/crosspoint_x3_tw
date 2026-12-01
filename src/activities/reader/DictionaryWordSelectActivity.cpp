@@ -148,9 +148,13 @@ void DictionaryWordSelectActivity::render(RenderLock&&) {
 
   auto* fcm = renderer.getFontCacheManager();
   auto scope = fcm->createPrewarmScope();
+  // The page behind is the reader's page: with vertical writing it is drawn a quarter turn
+  // clockwise, and the margins are those of its top right corner.
+  if (SETTINGS.readerVerticalWriting) renderer.beginQuarterTurnClockwise();
   if (page) page->render(renderer, fontId, marginLeft, marginTop);
   scope.endScanAndPrewarm();
   if (page) page->render(renderer, fontId, marginLeft, marginTop);
+  if (SETTINGS.readerVerticalWriting) renderer.endQuarterTurn();
 
   if (popup != Popup::None) {
     GUI.drawPopup(renderer, I18N.get(popupMsg));
