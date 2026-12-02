@@ -167,6 +167,14 @@ void HomeActivity::loadRecentCovers(int coverHeight) {
   bool showingLoading = false;
   Rect popupRect;
 
+  // A recent book with no cover path recorded gets the path its thumbnail would have, so that the
+  // thumbnail is looked for, and made when it is missing.
+  std::vector<size_t> booksWithoutRecordedCover;
+  for (size_t i = 0; i < recentBooks.size() && !coverGridUi; i++) {
+    if (recentBooks[i].coverBmpPath.empty()) booksWithoutRecordedCover.push_back(i);
+  }
+  resolveGridCoverPaths();
+
   int progress = 0;
   for (RecentBook& book : recentBooks) {
     // The cover grid shares one slot size; generating at any other height
@@ -197,10 +205,10 @@ void HomeActivity::loadRecentCovers(int coverHeight) {
           // so read the cover location straight from the EPUB.
           bool success =
               cacheLoaded ? epub.generateThumbBmp(thumbHeight) : epub.generateThumbBmpFromSource(thumbHeight);
-          if (!success) {
-            RECENT_BOOKS.updateBook(book.path, book.title, book.author, "");
-            book.coverBmpPath = "";
-          }
+          // For this visit only. A failure is not written to the recent books: it may not be there
+          // the next time (memory was short, the file was being replaced), and a recorded empty
+          // path would keep the cover from ever being tried again.
+          if (!success) book.coverBmpPath = "";
           coverRendered = false;
           requestUpdate();
         } else if (FsHelpers::hasXtcExtension(book.path)) {
@@ -214,10 +222,7 @@ void HomeActivity::loadRecentCovers(int coverHeight) {
             }
             GUI.fillPopupProgress(renderer, popupRect, 10 + progress * (90 / recentBooks.size()));
             bool success = xtc.generateThumbBmp(thumbHeight);
-            if (!success) {
-              RECENT_BOOKS.updateBook(book.path, book.title, book.author, "");
-              book.coverBmpPath = "";
-            }
+            if (!success) book.coverBmpPath = "";  // for this visit only, as for an EPUB above
             coverRendered = false;
             requestUpdate();
           }
@@ -225,6 +230,16 @@ void HomeActivity::loadRecentCovers(int coverHeight) {
       }
     }
     progress++;
+  }
+
+  // A path that was missing and now leads to a thumbnail is recorded, so that the next visit has
+  // it before the first drawing; this visit was drawn without it, so it is drawn again.
+  for (const size_t i : booksWithoutRecordedCover) {
+    const RecentBook& book = recentBooks[i];
+    if (book.coverBmpPath.empty()) continue;  // no thumbnail could be made
+    RECENT_BOOKS.updateBook(book.path, book.title, book.author, book.coverBmpPath);
+    coverRendered = false;
+    requestUpdate();
   }
 
   recentsLoaded = true;

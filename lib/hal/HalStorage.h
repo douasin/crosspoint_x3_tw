@@ -70,6 +70,17 @@ class HalStorage {
   bool openFileForWrite(const char* moduleName, const String& path, HalFile& file);
   bool removeDir(const char* path);
 
+  // The one way to restart the device while the card is mounted. Waits for the storage operation
+  // in progress on any task, writes the file system's cached sectors to the card, records that
+  // the session was closed in order, gives the card time to finish, and restarts. Does not return.
+  [[noreturn]] void syncFilesystemAndMarkSessionClosedAndRestart();
+  // False when the session before this one ended without the file system being written back
+  // first: the reset button, a crash, a watchdog, power lost. Files that were being written then
+  // may be incomplete. Reflects the state at boot; markSessionOpen() does not change the answer.
+  bool isLastSessionClosedInOrder();
+  // Records that a session is in progress. Call once per boot, after isLastSessionClosedInOrder().
+  void markSessionOpen();
+
   static HalStorage& getInstance() { return instance; }
 
   class StorageLock;  // private class, used internally
@@ -97,6 +108,9 @@ class HalFile : public Print {
   HalFile& operator=(const HalFile&) = delete;
 
   void flush();
+  // Writes the file's data and its directory entry to the card. False when that failed: what
+  // was written to the file since it was opened may then not be on the card.
+  bool sync();
   size_t getName(char* name, size_t len);
   size_t size();
   size_t fileSize();

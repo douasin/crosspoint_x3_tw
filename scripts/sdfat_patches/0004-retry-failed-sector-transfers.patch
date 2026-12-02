@@ -1,0 +1,133 @@
+Subject: [PATCH 4/4] SdSpiCard: attempt a failed sector transfer again
+
+A sector read or write that fails was reported to the caller at once. On a
+shared SPI bus a transfer fails now and then (a data token that times out,
+a CMD12 that is not answered, a CRC that does not match once USE_SD_CRC is
+on), and every caller above treats the one failure as final: a file read
+returns an error, a write leaves the file system half updated.
+
+Reading the same sectors again, or writing the same data to the same
+sectors again, has no side effect, so each transfer is attempted up to
+SD_SECTOR_TRANSFER_ATTEMPTS times. A multi-sector transfer the failure
+left open is closed first, so the next attempt starts from a command.
+
+Each failed attempt is reported through sdSectorTransferFailed(), a weak
+symbol the application may define to log and count them.
+
+---
+--- a/src/SdCard/SdSpiCard/SdSpiCard.cpp
++++ b/src/SdCard/SdSpiCard/SdSpiCard.cpp
+@@ -24,6 +24,12 @@
+  */
+ #include "SdSpiCard.h"
+ //==============================================================================
++// A transfer of sectors that failed is attempted this many times in all.
++static const uint8_t SD_SECTOR_TRANSFER_ATTEMPTS = 3;
++// Called after each failed attempt, when the application defines it.
++extern "C" void sdSectorTransferFailed(bool writing, uint32_t sector, uint32_t count, uint8_t errorCode,
++                                       uint32_t errorData, uint8_t attempt) __attribute__((weak));
++//==============================================================================
+ namespace {  // Avoid conflict with another Timeout class.
+ class Timeout {
+  public:
+@@ -483,6 +489,9 @@
+ }
+ //------------------------------------------------------------------------------
+ bool SdSpiCard::readSectors(Sector_t sector, uint8_t* dst, size_t ns) {
++  // One attempt at the transfer. Reading the same sectors again has no side
++  // effect, so a failed attempt is repeated below.
++  const auto transferOnce = [this](Sector_t sector, uint8_t* dst, size_t ns) -> bool {
+ #if ENABLE_DEDICATED_SPI
+   if (sdState() != READ_STATE || sector != m_curSector) {
+     if (!readStart(sector)) {
+@@ -510,6 +519,26 @@
+ #endif
+ fail:
+   return false;
++  };
++  for (uint8_t attempt = 1;; attempt++) {
++    if (transferOnce(sector, dst, ns)) {
++      return true;
++    }
++    const uint8_t failedCode = m_errorCode;
++    const uint32_t failedData = m_status;
++    // Leave a transfer the failure left open, so the next attempt starts from a command.
++    if (m_state == READ_STATE) {
++      readStop();
++    }
++    m_state = IDLE_STATE;
++    if (sdSectorTransferFailed) {
++      sdSectorTransferFailed(false, sector, ns, failedCode, failedData, attempt);
++    }
++    if (attempt >= SD_SECTOR_TRANSFER_ATTEMPTS) {
++      m_errorCode = failedCode;
++      return false;
++    }
++  }
+ }
+ //------------------------------------------------------------------------------
+ bool SdSpiCard::readStart(Sector_t sector) {
+@@ -661,6 +690,9 @@
+ }
+ //------------------------------------------------------------------------------
+ bool SdSpiCard::writeSector(Sector_t sector, const uint8_t* src) {
++  // One attempt at the transfer. Writing the same data to the same sector
++  // again has no side effect, so a failed attempt is repeated below.
++  const auto transferOnce = [this](Sector_t sector, const uint8_t* src) -> bool {
+ #ifndef OLD_WAY_WRITE_SECTOR
+ #if ENABLE_DEDICATED_SPI
+   if (m_dedicatedSpi) {
+@@ -699,9 +731,26 @@
+ fail:
+   spiStop();
+   return false;
++  };
++  for (uint8_t attempt = 1;; attempt++) {
++    if (transferOnce(sector, src)) {
++      return true;
++    }
++    const uint8_t failedCode = m_errorCode;
++    const uint32_t failedData = m_status;
++    if (sdSectorTransferFailed) {
++      sdSectorTransferFailed(true, sector, 1, failedCode, failedData, attempt);
++    }
++    if (attempt >= SD_SECTOR_TRANSFER_ATTEMPTS) {
++      return false;
++    }
++  }
+ }
+ //------------------------------------------------------------------------------
+ bool SdSpiCard::writeSectors(Sector_t sector, const uint8_t* src, size_t ns) {
++  // One attempt at the transfer. Writing the same data to the same sectors
++  // again has no side effect, so a failed attempt is repeated below.
++  const auto transferOnce = [this](Sector_t sector, const uint8_t* src, size_t ns) -> bool {
+ #if ENABLE_DEDICATED_SPI
+   if (sdState() != WRITE_STATE || m_curSector != sector) {
+     if (!writeStart(sector)) {
+@@ -730,6 +779,26 @@
+ fail:
+   spiStop();
+   return false;
++  };
++  for (uint8_t attempt = 1;; attempt++) {
++    if (transferOnce(sector, src, ns)) {
++      return true;
++    }
++    const uint8_t failedCode = m_errorCode;
++    const uint32_t failedData = m_status;
++    // Leave a transfer the failure left open, so the next attempt starts from a command.
++    if (m_state == WRITE_STATE) {
++      writeStop();
++    }
++    m_state = IDLE_STATE;
++    if (sdSectorTransferFailed) {
++      sdSectorTransferFailed(true, sector, ns, failedCode, failedData, attempt);
++    }
++    if (attempt >= SD_SECTOR_TRANSFER_ATTEMPTS) {
++      m_errorCode = failedCode;
++      return false;
++    }
++  }
+ }
+ //------------------------------------------------------------------------------
+ bool SdSpiCard::writeStart(Sector_t sector) {

@@ -92,6 +92,45 @@ void serviceBuilder(uint32_t& workUnits) {
   if ((++workUnits & 0x1Fu) == 0) delay(1);
 }
 
+// Reads parts of staged entries through a window of whole entries, so that a pass over the stage
+// in stage order asks the card for a window at a time rather than for each entry. Not for a pass
+// in another order: there nearly every read loads a window to use one entry of it, which measured
+// twice as slow as reading the entry alone.
+// The stage must not be written while one of these reads it.
+class StageWindowReader {
+ public:
+  explicit StageWindowReader(HalFile& stage) : stage(stage), window(makeUniqueNoThrow<uint8_t[]>(WINDOW_BYTES)) {}
+
+  // Copies `len` bytes at `offset` of the stage; they must lie within one staged entry. False
+  // when the card could not be read or the stage ends before them.
+  bool read(const uint64_t offset, void* data, const size_t len) {
+    // Without the memory for a window, each read goes to the card.
+    if (!window) return stage.seekSet(offset) && stage.read(data, len) == static_cast<int>(len);
+    const uint32_t wantedWindow = static_cast<uint32_t>(offset / WINDOW_BYTES);
+    if (loadedBytes == 0 || wantedWindow != loadedWindow) {
+      loadedBytes = 0;
+      if (!stage.seekSet(static_cast<size_t>(wantedWindow) * WINDOW_BYTES)) return false;
+      const int bytesRead = stage.read(window.get(), WINDOW_BYTES);
+      if (bytesRead <= 0) return false;
+      loadedBytes = static_cast<size_t>(bytesRead);
+      loadedWindow = wantedWindow;
+    }
+    const size_t offsetInWindow = static_cast<size_t>(offset - static_cast<uint64_t>(loadedWindow) * WINDOW_BYTES);
+    if (offsetInWindow + len > loadedBytes) return false;
+    memcpy(data, window.get() + offsetInWindow, len);
+    return true;
+  }
+
+ private:
+  static constexpr size_t ENTRIES_PER_WINDOW = 8;
+  static constexpr size_t WINDOW_BYTES = ENTRIES_PER_WINDOW * STAGE_STRIDE;
+
+  HalFile& stage;
+  std::unique_ptr<uint8_t[]> window;
+  uint32_t loadedWindow = 0;
+  size_t loadedBytes = 0;  // 0 when no window is loaded
+};
+
 bool recoverInterruptedInstall() {
   if (!Storage.exists(BACKUP_PATH)) return true;
   if (!Storage.exists(INDEX_PATH)) {
@@ -1296,11 +1335,11 @@ bool buildLibraryIndex(const char* rootPath, BuildStats& stats, const bool readM
       Storage.remove(folderStagePath.c_str());
       return false;
     }
+    StageWindowReader stageReader(read);
     for (uint16_t i = 0; i < st.books; i++) {
       serviceBuilder(serviceUnits);
       ClixRecord r{};
-      if (!read.seekSet(static_cast<uint64_t>(i) * STAGE_STRIDE) ||
-          read.read(reinterpret_cast<uint8_t*>(&r), sizeof(r)) != static_cast<int>(sizeof(r))) {
+      if (!stageReader.read(static_cast<uint64_t>(i) * STAGE_STRIDE, &r, sizeof(r))) {
         LOG_ERR("LIBIDX", "firstSeen reconciliation: short read at record %u", static_cast<unsigned>(i));
         read.close();
         Storage.remove(STAGE_PATH);
@@ -1388,12 +1427,12 @@ bool buildLibraryIndex(const char* rootPath, BuildStats& stats, const bool readM
         Storage.remove(folderStagePath.c_str());
         return false;
       }
+      StageWindowReader stageReader(stage);
       for (uint16_t i = 0; i < st.books; i++) {
         serviceBuilder(serviceUnits);
         ClixRecord r{};
         const uint64_t offset = static_cast<uint64_t>(i) * STAGE_STRIDE;
-        if (!stage.seekSet(offset) ||
-            stage.read(reinterpret_cast<uint8_t*>(&r), sizeof(r)) != static_cast<int>(sizeof(r))) {
+        if (!stageReader.read(offset, &r, sizeof(r))) {
           LOG_ERR("LIBIDX", "title sort: record stage read failed at %u", static_cast<unsigned>(offset));
           stage.close();
           Storage.remove(STAGE_PATH);

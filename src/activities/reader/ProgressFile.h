@@ -53,8 +53,8 @@ inline bool writeAtomic(const std::string& cachePath, const uint8_t* data, size_
   // SdFat's rename does not overwrite an existing destination, so drop the old
   // canonical file first. The brief window where neither file exists reads as
   // "no saved progress" on next launch -- never a corrupt, unclearable file.
-  Storage.remove(finalPath.c_str());
-  if (!Storage.rename(tmpPath.c_str(), finalPath.c_str())) {
+  // Storage.replaceFile does the replacing, and leaves no moment without one of the two files.
+  if (!Storage.replaceFile(tmpPath.c_str(), finalPath.c_str())) {
     LOG_ERR("PRG", "Failed to rename temp progress into place: %s", finalPath.c_str());
     return false;
   }

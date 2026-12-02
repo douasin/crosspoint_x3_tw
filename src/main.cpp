@@ -15,6 +15,7 @@
 #include <HalSystem.h>
 #include <HalTiltSensor.h>
 #include <I18n.h>
+#include <LibraryBuilder.h>
 #include <Logging.h>
 #include <SPI.h>
 #include <TrustedTime.h>
@@ -185,7 +186,7 @@ static void silentRestartTo(const uint32_t target, const char* targetName) {
   // to the reader they just exited.
   GUI.drawPopup(renderer, tr(STR_LOADING_POPUP));
   delay(50);
-  ESP.restart();
+  Storage.syncFilesystemAndMarkSessionClosedAndRestart();
 }
 
 void silentRestart() { silentRestartTo(SILENT_REBOOT_TARGET_HOME, "home"); }
@@ -206,7 +207,7 @@ void silentRestartToJoinNetwork() {
   LOG_DBG("MAIN", "Silent restart (target=join-network)");
   GUI.drawPopup(renderer, tr(STR_LOADING_POPUP));
   delay(50);
-  ESP.restart();
+  Storage.syncFilesystemAndMarkSessionClosedAndRestart();
 }
 
 void silentRestartToLibrarySync() {
@@ -219,7 +220,7 @@ void silentRestartToLibrarySync() {
   LOG_DBG("MAIN", "Silent restart (target=library-sync)");
   GUI.drawPopup(renderer, tr(STR_LOADING_POPUP));
   delay(50);
-  ESP.restart();
+  Storage.syncFilesystemAndMarkSessionClosedAndRestart();
 }
 
 void restartToHomeAfterStorageHandoff() {
@@ -229,7 +230,7 @@ void restartToHomeAfterStorageHandoff() {
   GUI.drawPopup(renderer, tr(STR_LOADING_POPUP));
   delay(50);
   handoffUsbOtgToSerialJtag();
-  ESP.restart();
+  Storage.syncFilesystemAndMarkSessionClosedAndRestart();
 }
 
 void toggleFrontlight() {
@@ -771,6 +772,14 @@ void setup() {
     activityManager.goToFullScreenMessage("SD card error", EpdFontFamily::BOLD);
     return;
   }
+  // A session that ended without the file system being written back may have left the library
+  // index behind what is on the card, or half written: have it rebuilt.
+  if (!Storage.isLastSessionClosedInOrder()) {
+    LOG_INF("MAIN", "The last session was not closed in order (reset %d): the library index will be rebuilt",
+            static_cast<int>(esp_reset_reason()));
+    library::markLibraryIndexDirty();
+  }
+  Storage.markSessionOpen();
 
   HalSystem::checkPanic();
 

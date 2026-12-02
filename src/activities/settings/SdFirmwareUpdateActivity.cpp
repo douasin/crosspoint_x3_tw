@@ -188,7 +188,7 @@ void SdFirmwareUpdateActivity::performUpdate() {
   }
   requestUpdateAndWait();
   delay(1500);
-  ESP.restart();
+  Storage.syncFilesystemAndMarkSessionClosedAndRestart();
 }
 
 void SdFirmwareUpdateActivity::loop() {

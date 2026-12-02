@@ -31,6 +31,8 @@ namespace fui = freeink::ui;
 
 namespace {
 constexpr int SIDE_PADDING = 12;
+// How long the message that the library could not be rebuilt stays up.
+constexpr unsigned long REBUILD_FAILED_MESSAGE_MS = 2500;
 
 // Side clearance for the footer text in the panel's bottom corners.
 int bottomCornerClearance() {
@@ -106,7 +108,12 @@ void LibraryListActivity::onEnter() {
   if (rebuildNeeded) {
     index.close();
     GUI.drawPopup(renderer, tr(STR_LIBRARY_REBUILDING));
-    rebuildIndex();
+    if (!rebuildIndex()) {
+      // The list that follows is the previous index: say so, or the books that were added look lost.
+      // The mark that asks for a rebuild stays, so the next entry tries again.
+      GUI.drawPopup(renderer, tr(STR_LIBRARY_REBUILD_FAILED));
+      delay(REBUILD_FAILED_MESSAGE_MS);
+    }
     if (!index.open(library::libraryIndexPath())) LOG_ERR("LIB", "cannot open library index");
   }
   degraded = index.isOpen() && index.ranksDegraded();

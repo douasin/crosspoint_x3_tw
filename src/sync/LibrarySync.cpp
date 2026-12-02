@@ -63,6 +63,8 @@ constexpr char PART_SUFFIX[] = ".part";
 // A file is fetched in ranged requests of this size, see Session::Impl::fetchToFile.
 constexpr uint32_t FILE_PIECE_BYTES = 8 * 1024;
 constexpr int MAX_PIECE_FAILURES = 3;
+// How many times in a row a fetched file may turn out not to hash to its content version.
+constexpr int MAX_CONTENT_FAILURES = 3;
 // How long a failed piece waits before it is asked for again, while the network is still joined.
 constexpr unsigned long PIECE_RETRY_PAUSE_MS = 1000;
 // How long to wait for the network to be joined again after it was lost.
@@ -674,11 +676,67 @@ struct Session::Impl {
   // A piece that fails is asked for again on a fresh connection, MAX_PIECE_FAILURES times in a
   // row at most: after a pause while the network is still joined, or once the network is joined
   // again when it was lost. `isCancelRequested` is asked now and then between pieces.
+  //
+  // `expectedVersion` is the content version the server lists for the file: the first hex digits
+  // of its SHA-256. The part file is read back from the card and has to hash to it before it is
+  // swapped in; one that does not is thrown away and fetched again, MAX_CONTENT_FAILURES times at
+  // most. An empty `expectedVersion` skips the check.
   bool fetchToFile(const std::string& relative, const std::string& sdPath, const uint32_t expectedSize,
-                   const std::function<bool()>& isCancelRequested, std::string& error) {
+                   const std::string_view expectedVersion, const std::function<bool()>& isCancelRequested,
+                   std::string& error) {
     const size_t slash = sdPath.find_last_of('/');
     if (slash != std::string::npos && slash > 0) Storage.mkdir(sdPath.substr(0, slash).c_str());
     const std::string partPath = sdPath + PART_SUFFIX;
+    for (int contentFailures = 0;; ++contentFailures) {
+      if (!fetchToPartFile(relative, partPath, expectedSize, isCancelRequested, error)) {
+        Storage.remove(partPath.c_str());
+        return false;
+      }
+      if (expectedVersion.empty() || isFileOfContentVersion(partPath, expectedVersion)) break;
+      Storage.remove(partPath.c_str());
+      LOG_ERR("LSYNC", "Content of %s differs from the server's (attempt %d)", sdPath.c_str(), contentFailures + 1);
+      if (contentFailures + 1 >= MAX_CONTENT_FAILURES) {
+        error = "content differs " + sdPath;
+        return false;
+      }
+    }
+    if (!Storage.replaceFile(partPath.c_str(), sdPath.c_str())) {
+      Storage.remove(partPath.c_str());
+      error = "write " + sdPath;
+      return false;
+    }
+    return true;
+  }
+
+  // True when the file at `path` hashes (SHA-256) to a value whose hex digits begin with `version`.
+  static bool isFileOfContentVersion(const std::string& path, const std::string_view version) {
+    HalFile file;
+    if (!Storage.openFileForRead("LSYNC", path, file)) return false;
+    wc_Sha256 sha;
+    if (wc_InitSha256(&sha) != 0) {
+      file.close();
+      return false;
+    }
+    uint8_t buffer[512];
+    int length = 0;
+    bool hashed = true;
+    while (hashed && (length = file.read(buffer, sizeof(buffer))) > 0) {
+      hashed = wc_Sha256Update(&sha, buffer, static_cast<word32>(length)) == 0;
+    }
+    file.close();
+    uint8_t hash[32];
+    hashed = wc_Sha256Final(&sha, hash) == 0 && hashed && length == 0;
+    wc_Sha256Free(&sha);
+    if (!hashed || version.size() > sizeof(hash) * 2) return false;
+    char hex[sizeof(hash) * 2 + 1];
+    for (size_t i = 0; i < sizeof(hash); i++) snprintf(hex + 2 * i, 3, "%02x", hash[i]);
+    return std::string_view(hex, version.size()) == version;
+  }
+
+  // Writes the whole of `relative` to `partPath`. False when it could not be fetched in full or
+  // the fetch was cancelled; what `partPath` then holds is of no use.
+  bool fetchToPartFile(const std::string& relative, const std::string& partPath, const uint32_t expectedSize,
+                       const std::function<bool()>& isCancelRequested, std::string& error) {
     const std::string url = baseUrl + relative;
     uint32_t offset = 0;
     {
@@ -736,19 +794,15 @@ struct Session::Impl {
           if (isCancelRequested()) break;
         }
       }
-      part.flush();
-      // `part` closes here, before the file is renamed or removed.
+      // Closed here, before the file is read back, renamed or removed. A file that did not reach
+      // the card is not a fetched file.
+      const bool partSynced = part.sync();
+      if (!part.close() || !partSynced) {
+        error = "write " + partPath;
+        return false;
+      }
     }
-    if (offset != expectedSize) {
-      Storage.remove(partPath.c_str());
-      return false;
-    }
-    if (!Storage.replaceFile(partPath.c_str(), sdPath.c_str())) {
-      Storage.remove(partPath.c_str());
-      error = "write " + sdPath;
-      return false;
-    }
-    return true;
+    return offset == expectedSize;
   }
 
   // Sends the positions in `body` (one "<spine> <page> <total> <offset or -> <path>" per line).
@@ -871,10 +925,7 @@ struct Session::Impl {
   bool fetchReadingTimeSummaryAndStoreIt(std::string& error) {
     String text;
     if (!getText("reading_time/", MAX_LIST_BYTES, text, error)) return false;
-    HalFile file;
-    const bool stored = Storage.openFileForWrite("LSYNC", reading_stats::SUMMARY_PATH, file) &&
-                        file.write(text.c_str(), text.length()) == text.length();
-    if (file.isOpen()) file.close();
+    const bool stored = Storage.writeFile(reading_stats::SUMMARY_PATH, text);
     if (!stored) error = std::string("write ") + reading_stats::SUMMARY_PATH;
     return stored;
   }
@@ -1363,8 +1414,8 @@ Outcome Session::syncAndSaveState(const ServerStatus& status, const ProgressCall
           const auto isCancelRequestedDuringFile = [&]() {
             return isStopRequested(Step::FetchingBooks, filesFetched, filesToFetchCount, fileName);
           };
-          if (!impl_->fetchToFile("file/" + encodedPath(file.path), sdPath, file.size, isCancelRequestedDuringFile,
-                                  outcome.error)) {
+          if (!impl_->fetchToFile("file/" + encodedPath(file.path), sdPath, file.size, file.version.text,
+                                  isCancelRequestedDuringFile, outcome.error)) {
             if (outcome.cancelled) outcome.error.clear();
             bookComplete = false;
             break;
@@ -1466,8 +1517,8 @@ Outcome Session::syncAndSaveState(const ServerStatus& status, const ProgressCall
         return isStopRequested(Step::FetchingWallpapers, static_cast<int>(i), static_cast<int>(wanted.size()),
                                file.path.c_str());
       };
-      if (!impl_->fetchToFile("wallpaper/" + encodedPath(file.path), sdPath, file.size, isCancelRequestedDuringFile,
-                              outcome.error)) {
+      if (!impl_->fetchToFile("wallpaper/" + encodedPath(file.path), sdPath, file.size, file.version,
+                              isCancelRequestedDuringFile, outcome.error)) {
         if (outcome.cancelled) outcome.error.clear();
         return finish();
       }
@@ -1579,8 +1630,8 @@ Outcome Session::syncAndSaveState(const ServerStatus& status, const ProgressCall
                                    static_cast<int>(fontFamilies.size()), file.path.c_str());
           };
           if (isCancelRequestedDuringFile()) return finish();
-          if (!impl_->fetchToFile("font_supplement/" + file.path, sdPath, file.size, isCancelRequestedDuringFile,
-                                  outcome.error)) {
+          if (!impl_->fetchToFile("font_supplement/" + file.path, sdPath, file.size, file.version,
+                                  isCancelRequestedDuringFile, outcome.error)) {
             if (outcome.cancelled) outcome.error.clear();
             return finish();
           }
