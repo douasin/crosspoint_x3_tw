@@ -3,6 +3,9 @@
 #include <HalStorage.h>
 #include <Logging.h>
 
+#include <algorithm>
+#include <cstring>
+
 namespace reading_display {
 
 namespace {
@@ -38,6 +41,32 @@ int leadingNumberOfFileAt(const std::string& bookPath) {
     at++;
   }
   return number;
+}
+
+std::string chapterLabelAtStartOf(const std::string& title) {
+  // "第" ... one of these: a numbered chapter. The number is kept as the title writes it.
+  static constexpr const char* const COUNTERS[] = {"章", "話", "话", "回", "節", "节", "幕", "夜"};
+  // How far after "第" the counter may come, in bytes: room for a number of seven characters.
+  static constexpr size_t MAX_BYTES_TO_COUNTER = 21;
+  static constexpr const char* const NAMES[] = {"序章", "序幕", "序曲", "楔子",   "最終章",     "終章",       "终章",
+                                                "尾聲", "終幕", "後記", "后记",   "間章",       "间章",       "幕間",
+                                                "幕间", "插圖", "插图", "番外",   "外傳",       "プロローグ", "エピローグ",
+                                                "あとがき"};
+  static constexpr char ORDINAL_MARK[] = "第";
+  const size_t markLength = sizeof(ORDINAL_MARK) - 1;
+  if (title.compare(0, markLength, ORDINAL_MARK) == 0) {
+    size_t counterEnd = std::string::npos;
+    for (const char* const counter : COUNTERS) {
+      const size_t at = title.find(counter, markLength);
+      if (at == std::string::npos || at > markLength + MAX_BYTES_TO_COUNTER) continue;
+      counterEnd = std::min(counterEnd, at + strlen(counter));
+    }
+    if (counterEnd != std::string::npos) return title.substr(0, counterEnd);
+  }
+  for (const char* const name : NAMES) {
+    if (title.compare(0, strlen(name), name) == 0) return name;
+  }
+  return {};
 }
 
 void storeForFolder(const std::string& folderPath, const std::string& value) {

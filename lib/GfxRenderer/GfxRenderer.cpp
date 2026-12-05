@@ -503,10 +503,11 @@ static bool isUprightInTurnedText(const uint32_t cp) {
   if (cp >= 0xF900 && cp <= 0xFAFF) return true;    // compatibility ideographs
   if (cp >= 0x20000 && cp <= 0x3FFFF) return true;  // ideograph extensions
   if (cp < 0xFF00 || cp > 0xFFEF) return false;
-  switch (cp) {  // full-width brackets, dashes and the tilde
+  switch (cp) {  // full-width brackets, dashes, the equals sign and the tilde
     case 0xFF08:
     case 0xFF09:
     case 0xFF0D:
+    case 0xFF1D:
     case 0xFF3B:
     case 0xFF3D:
     case 0xFF3F:
@@ -2485,10 +2486,11 @@ int GfxRenderer::drawScaledCodepoint(const int fontId, const uint32_t cp, const 
   const auto fontIt = fontMap.find(fontId);
   if (fontIt == fontMap.end()) return 0;
   const EpdFontFamily& font = fontIt->second;
-  const EpdGlyph* glyph = font.getGlyph(cp, style);
-  if (!glyph) return 0;
+  EpdGlyph solidFallback;
+  const EpdFontData* fontData = nullptr;
+  const EpdGlyph* glyph = font.getGlyphMetrics(cp, solidFallback, style, &fontData);
+  if (!glyph || glyph == &solidFallback) return 0;
   const int advance = fp4::toPixel(static_cast<int32_t>(glyph->advanceX) * scale256 / 256);
-  const EpdFontData* fontData = font.getData(style);
   const uint8_t* bitmap = getGlyphBitmap(fontData, glyph);
   if (!bitmap) return advance;
 

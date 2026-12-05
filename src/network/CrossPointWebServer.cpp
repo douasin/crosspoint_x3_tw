@@ -1556,6 +1556,7 @@ void CrossPointWebServer::handleDelete() const {
       // It's a file (or couldn't open as dir) — remove file
       if (f) f.close();
       success = removeBookFile(itemPath.c_str());
+      if (success && library::isLibraryBookFile(itemPath.c_str())) library::markLibraryIndexDirty();
     }
 
     if (!success) {

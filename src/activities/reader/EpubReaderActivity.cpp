@@ -16,6 +16,7 @@
 #include <Logging.h>
 #include <Memory.h>
 #include <TrustedTime.h>
+#include <Utf8.h>
 #include <WiFi.h>
 #include <esp_system.h>
 
@@ -1864,9 +1865,16 @@ void EpubReaderActivity::renderBook() {
         const int target = pendingPageJump.has_value() ? *pendingPageJump : (nextPageNumber < 0 ? 0 : nextPageNumber);
         const bool anchorJump = !pendingAnchor.empty();
 
+        // A page the partial holds is shown at once; the build that extends the partial starts
+        // from loop() afterwards, where the margin applies. Building first would hold back the
+        // page for as long as the chapter takes to parse again from its start, which is what a
+        // wake near the partial's end used to wait for. Entering a chapter from its end keeps the
+        // margin: the page wanted there is the chapter's last, which the partial does not hold.
+        const bool lastPageWanted = !pendingPageJump.has_value() && nextPageNumber < 0;
+        const int marginBeforePartialEnd = lastPageWanted ? PARTIAL_REBUILD_START_MARGIN : 0;
         if (section->isPartial() &&
             (anchorJump ? section->getPageForAnchor(pendingAnchor).has_value()
-                        : target + PARTIAL_REBUILD_START_MARGIN < static_cast<int>(section->pageCount))) {
+                        : target + marginBeforePartialEnd < static_cast<int>(section->pageCount))) {
           LOG_DBG("ERS", "Partial covers target %d of %d; deferring extension build", target, section->pageCount);
         } else {
           const size_t spineBytes =
@@ -2648,6 +2656,8 @@ void EpubReaderActivity::renderStatusBar() const {
   const float bookProgress = epub ? (epub->calculateProgress(currentSpineIndex, sectionChapterProg) * 100) : 0;
 
   std::string title;
+  // Set where the title is the chapter's: the place then leaves the chapter out.
+  bool titleNamesChapter = false;
   int textYOffset = 0;
   const auto sb = SETTINGS.statusBarSpec();
 
@@ -2675,6 +2685,7 @@ void EpubReaderActivity::renderStatusBar() const {
       statusTitleSpine = currentSpineIndex;
     }
     title = epub ? statusTitle : tr(STR_UNNAMED);
+    titleNamesChapter = true;
   } else if (sb.titleMode == CrossPointSettings::STATUS_BAR_TITLE::BOOK_TITLE) {
     title = epub ? epub->getTitle() : "";
   }
@@ -2685,20 +2696,41 @@ void EpubReaderActivity::renderStatusBar() const {
   }
   const bool namesPlaces = readingDisplayKind != reading_display::Kind::None;
   // The lookup reads book.bin; a page render draws the bar several times.
-  if (namesPlaces && readingPlaceSpine != currentSpineIndex && epub) {
+  if (namesPlaces && epub &&
+      (readingPlaceSpine != currentSpineIndex || readingPlaceLeavesChapterToTitle != titleNamesChapter)) {
     const int tocIndex = epub->getTocIndexForSpineIndex(currentSpineIndex);
     const int fileNumber = reading_display::leadingNumberOfFileAt(epub->getPath());
     char place[48] = "";
     if (readingDisplayKind == reading_display::Kind::Chapter) {
       // The file's name starts with the number of its first chapter.
       if (tocIndex != -1) snprintf(place, sizeof(place), tr(STR_READING_PLACE_CHAPTER_FORMAT), fileNumber + tocIndex);
+    } else if (tocIndex != -1 && titleNamesChapter) {
+      // The title beside it already says which chapter: the place adds the volume only.
+      snprintf(place, sizeof(place), tr(STR_READING_PLACE_VOLUME_FORMAT), fileNumber);
     } else if (tocIndex != -1) {
-      snprintf(place, sizeof(place), tr(STR_READING_PLACE_VOLUME_CHAPTER_FORMAT), fileNumber, tocIndex + 1);
+      // The chapter goes by what its own title calls it: counting the volume's contents would
+      // number a prologue, an interlude or an afterword as chapters. A title that names no
+      // chapter is shown itself, cut to MAX_READING_PLACE_TITLE_BYTES: no count is shown, so
+      // nothing tells how many chapters the volume has.
+      char volume[20];
+      snprintf(volume, sizeof(volume), tr(STR_READING_PLACE_VOLUME_FORMAT), fileNumber);
+      const std::string chapterTitle = epub->getTocItem(tocIndex).title;
+      const std::string label = reading_display::chapterLabelAtStartOf(chapterTitle);
+      if (label.empty()) {
+        const int titleBytes = static_cast<int>(chapterTitle.size());
+        const int shownBytes =
+            utf8SafeTruncateBuffer(chapterTitle.data(), std::min(titleBytes, MAX_READING_PLACE_TITLE_BYTES));
+        snprintf(place, sizeof(place), "%s %.*s%s", volume, shownBytes, chapterTitle.c_str(),
+                 shownBytes < titleBytes ? "\xE2\x80\xA6" : "");
+      } else {
+        snprintf(place, sizeof(place), "%s %s", volume, label.c_str());
+      }
     } else {
       snprintf(place, sizeof(place), tr(STR_READING_PLACE_VOLUME_FORMAT), fileNumber);
     }
     readingPlace = place;
     readingPlaceSpine = currentSpineIndex;
+    readingPlaceLeavesChapterToTitle = titleNamesChapter;
   }
 
   GUI.drawStatusBar(renderer, bookProgress, currentPage, pageCount, title, 0, textYOffset, true, currentPageBookmarked,

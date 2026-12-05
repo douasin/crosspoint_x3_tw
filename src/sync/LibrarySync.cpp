@@ -1305,7 +1305,10 @@ Outcome Session::syncAndSaveState(const ServerStatus& status, const ProgressCall
       }
     }
     if (positionLost) {
-      changedBooks.push_back(ChangedBook{bookId, store.versionOfBook(bookId), {}, recordedCount});
+      // The book list names only books whose version changed; this one is named by its folder.
+      const std::string folder = folderOfFirstRecordedFile(bookId);
+      changedBooks.push_back(ChangedBook{bookId, store.versionOfBook(bookId),
+                                         folder.substr(folder.find_last_of('/') + 1), recordedCount});
       continue;
     }
     if (!impl_->rewriteRecordAndRemoveUnlistedFilesAndTakeAndReportPositions(bookId, nullptr, positionsElsewhere, outcome,

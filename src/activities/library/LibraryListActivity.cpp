@@ -1,6 +1,7 @@
 #include "LibraryListActivity.h"
 
 #include <BoardConfig.h>
+#include <FontCacheManager.h>
 #include <FreeInkUIIcon.h>
 #include <GfxRenderer.h>
 #include <HalStorage.h>
@@ -136,7 +137,14 @@ void LibraryListActivity::onExit() {
 
 bool LibraryListActivity::rebuildIndex() {
   library::BuildStats stats;
-  const bool ok = library::buildLibraryIndex("/", stats, SETTINGS.libraryUseMetadata != 0);
+  bool ok = false;
+  {
+    // Reading a new book's title unpacks parts of the book, which takes over 40 KB. Nothing is drawn
+    // during the build, so the frame buffer's memory is lent for it. The screen has to be drawn
+    // again in full afterwards.
+    GfxRenderer::FrameBufferLoan loan(renderer);
+    ok = library::buildLibraryIndex("/", stats, SETTINGS.libraryUseMetadata != 0);
+  }
   if (!ok) {
     LOG_ERR("LIB", "index build failed");
     return false;
@@ -258,7 +266,7 @@ bool LibraryListActivity::isShelfShown() const {
 }
 
 void LibraryListActivity::loadShelfAndResetList() {
-  shelf.loadEntries(index);
+  shelf.writeShelfFileWhenIndexChangedAndFindRecentEntries(index);
   auto& nav = activeNav();
   nav.selected = 0;
   nav.top = 0;
@@ -403,6 +411,8 @@ void LibraryListActivity::promptRebuildIndex() {
   RenderLock lock(*this);
   GUI.drawPopup(renderer, tr(STR_LIBRARY_REBUILDING));
   index.close();
+  // Reading a new book's title needs one large block; the caches of the list's text sit in its way.
+  if (auto* fontCaches = renderer.getFontCacheManager()) fontCaches->releaseSdFontCaches();
   rebuildIndex();
   if (!index.open(library::libraryIndexPath())) LOG_ERR("LIB", "cannot open library index");
   resetAfterRebuild();
@@ -413,7 +423,7 @@ void LibraryListActivity::resetAfterRebuild() {
   // Sort positions, group starts, and pinned rows all point into the old order.
   applyFilter();
   resolvePinned();
-  if (isShelfShown()) shelf.loadEntries(index);
+  if (isShelfShown()) shelf.writeShelfFileWhenIndexChangedAndFindRecentEntries(index);
   auto& nav = activeNav();
   const int count = listCount();
   if (count == 0) {
@@ -490,10 +500,15 @@ void LibraryListActivity::promptDeleteBookByPath(const std::string& path, const 
       RenderLock lock(*this);
       if (!result.isCancelled) {
         LOG_DBG("LIB", "deleting %s", path.c_str());
-        if (!removeBookFile(path)) LOG_ERR("LIB", "cannot delete %s", path.c_str());
+        const bool removed = removeBookFile(path);
+        if (!removed) LOG_ERR("LIB", "cannot delete %s", path.c_str());
         RECENT_BOOKS.removeByPath(path);  // saves on removal
         GUI.drawPopup(renderer, tr(STR_LIBRARY_REBUILDING));
-        rebuildIndex();
+        if (!removed || !library::writeLibraryIndexWithoutBookAndInstallIt(path)) {
+          // Reading a new book's title needs one large block; the caches of the list's text sit in its way.
+          if (auto* fontCaches = renderer.getFontCacheManager()) fontCaches->releaseSdFontCaches();
+          rebuildIndex();
+        }
       }
       if (!index.open(library::libraryIndexPath())) LOG_ERR("LIB", "cannot reopen library index");
       if (!result.isCancelled) {
@@ -559,7 +574,7 @@ void LibraryListActivity::selectTab(const int index, const bool toggleIfActive) 
   applyFilter();
   activeTabIndex = index;
   refreshOverlap();
-  if (isShelfShown()) shelf.loadEntries(this->index);
+  if (isShelfShown()) shelf.writeShelfFileWhenIndexChangedAndFindRecentEntries(this->index);
   // Tab changes happen only while the bar owns focus. A tab's remembered row
   // must not pull focus back into the list after the switch.
   auto& nav = activeNav();

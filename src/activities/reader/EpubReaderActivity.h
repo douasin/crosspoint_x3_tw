@@ -138,6 +138,8 @@ class EpubReaderActivity final : public ReaderActivity {
   mutable bool readingDisplayLoaded = false;
   mutable reading_display::Kind readingDisplayKind = reading_display::Kind::None;
   mutable int readingPlaceSpine = -1;
+  // Whether readingPlace was made without the chapter, the status bar's title showing it.
+  mutable bool readingPlaceLeavesChapterToTitle = false;
   mutable std::string readingPlace;
 
   static constexpr int BUILD_PAGES_PER_CHUNK = 8;
@@ -169,6 +171,8 @@ class EpubReaderActivity final : public ReaderActivity {
   mutable LinkNoteTitle linkNoteTitle;
   static constexpr size_t RENDER_MIN_FREE_HEAP = 24 * 1024;
   static constexpr int PARTIAL_REBUILD_START_MARGIN = 15;
+  // How much of a chapter's title the status bar shows as the place: eight CJK characters.
+  static constexpr int MAX_READING_PLACE_TITLE_BYTES = 24;
   static constexpr int BUILD_POPUP_PAGE_THRESHOLD = 20;
   static constexpr size_t BUILD_POPUP_BYTE_THRESHOLD = 96 * 1024;
   static constexpr unsigned long BUILD_POPUP_DEADLINE_MS = 1000;

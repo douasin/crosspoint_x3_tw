@@ -6,6 +6,7 @@
 #include <I18n.h>
 #include <Logging.h>
 #include <Memory.h>
+#include <Utf8.h>
 #include <Xtc.h>
 
 #include <algorithm>
@@ -14,6 +15,9 @@
 #include "util/ReadingDisplay.h"
 
 namespace {
+// How much of a chapter's title the book card shows as the place: twelve CJK characters.
+constexpr int MAX_BOOK_CARD_PLACE_TITLE_BYTES = 36;
+
 uint32_t readLe32(const uint8_t* p) {
   return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
 }
@@ -50,7 +54,22 @@ std::string loadBookPlace(const std::string& path) {
     // The file's name starts with the number of its first chapter.
     if (tocIndex != -1) snprintf(place, sizeof(place), tr(STR_BOOK_CARD_PLACE_CHAPTER_FORMAT), fileNumber + tocIndex);
   } else if (tocIndex != -1) {
-    snprintf(place, sizeof(place), tr(STR_BOOK_CARD_PLACE_VOLUME_CHAPTER_FORMAT), fileNumber, tocIndex + 1);
+    // The chapter goes by what its own title calls it, as on the reading screen: counting the
+    // volume's contents would number a prologue or an afterword as chapters. A title that names
+    // no chapter is shown itself, cut to MAX_BOOK_CARD_PLACE_TITLE_BYTES.
+    char volume[24];
+    snprintf(volume, sizeof(volume), tr(STR_BOOK_CARD_PLACE_VOLUME_FORMAT), fileNumber);
+    const std::string chapterTitle = epub->getTocItem(tocIndex).title;
+    const std::string label = reading_display::chapterLabelAtStartOf(chapterTitle);
+    if (label.empty()) {
+      const int titleBytes = static_cast<int>(chapterTitle.size());
+      const int shownBytes =
+          utf8SafeTruncateBuffer(chapterTitle.data(), std::min(titleBytes, MAX_BOOK_CARD_PLACE_TITLE_BYTES));
+      snprintf(place, sizeof(place), "%s %.*s%s", volume, shownBytes, chapterTitle.c_str(),
+               shownBytes < titleBytes ? "\xE2\x80\xA6" : "");
+    } else {
+      snprintf(place, sizeof(place), "%s %s", volume, label.c_str());
+    }
   } else {
     snprintf(place, sizeof(place), tr(STR_BOOK_CARD_PLACE_VOLUME_FORMAT), fileNumber);
   }

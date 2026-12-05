@@ -68,6 +68,12 @@ struct BuildStats {
 // without building the reader's spine, TOC, CSS, or section caches.
 bool buildLibraryIndex(const char* rootPath, BuildStats& stats, bool readMetadata = false);
 
+// Writes the index again without the book at `path`, from the index alone, and installs it: for a
+// book whose file was just removed. False when the index does not hold the book, when leaving it
+// out could change another book's entry or the folders, or when the card failed; the index is
+// then as it was and has to be built.
+bool writeLibraryIndexWithoutBookAndInstallIt(std::string_view path);
+
 // Live index path, shared by the builder and activity.
 const char* libraryIndexPath();
 

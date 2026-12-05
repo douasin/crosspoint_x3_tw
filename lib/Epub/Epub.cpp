@@ -943,27 +943,33 @@ bool Epub::generateCoverBmp(bool cropped, bool originalThresholds) const {
 std::string Epub::getThumbBmpPath() const { return cachePath + "/thumb_[HEIGHT].bmp"; }
 std::string Epub::getThumbBmpPath(int height) const { return cachePath + "/thumb_" + std::to_string(height) + ".bmp"; }
 
+std::string Epub::noCoverMarkerPath() const { return cachePath + "/no_cover"; }
+
+bool Epub::isKnownToHaveNoCover() const { return Storage.exists(noCoverMarkerPath().c_str()); }
+
 bool Epub::generateThumbBmp(int height) const {
   // Already generated, return true
   if (Storage.exists(getThumbBmpPath(height).c_str())) {
     return true;
   }
+  if (isKnownToHaveNoCover()) return false;
 
   if (!bookMetadataCache || !bookMetadataCache->isLoaded()) {
     LOG_ERR("EBP", "Cannot generate thumb BMP, cache not loaded");
     return false;
   }
 
-  return generateThumbBmpForCover(height, bookMetadataCache->coreMetadata.coverItemHref);
+  return generateThumbBmpForCoverOrRememberBookHasNoCover(height, bookMetadataCache->coreMetadata.coverItemHref);
 }
 
 bool Epub::generateThumbBmpFromSource(int height) {
   if (Storage.exists(getThumbBmpPath(height).c_str())) return true;
+  if (isKnownToHaveNoCover()) return false;
   if (Txt::isTxtOrMd(filepath)) {
     std::string companionCover = Txt::findCompanionCoverImage(filepath);
     if (companionCover.empty()) return false;
     setupCacheDir();
-    return generateThumbBmpForCover(height, companionCover);
+    return generateThumbBmpForCoverOrRememberBookHasNoCover(height, companionCover);
   }
   // Parser input and metadata outlive parsing but exceed the small task stack budget.
   auto metadata = makeUniqueNoThrow<BookMetadataCache::BookMetadata>();
@@ -981,12 +987,17 @@ bool Epub::generateThumbBmpFromSource(int height) {
   // The cover of a protected book is encrypted like everything else.
   if (!decryptor && !openProtection()) return false;
   setupCacheDir();
-  return generateThumbBmpForCover(height, metadata->coverItemHref);
+  return generateThumbBmpForCoverOrRememberBookHasNoCover(height, metadata->coverItemHref);
 }
 
-bool Epub::generateThumbBmpForCover(int height, const std::string& coverImageHref) const {
+bool Epub::generateThumbBmpForCoverOrRememberBookHasNoCover(int height, const std::string& coverImageHref) const {
   if (coverImageHref.empty()) {
     LOG_DBG("EBP", "No known cover image for thumbnail");
+    // Kept beside the book's other cached data, so it goes when the book file is replaced and
+    // the cache cleared: a later copy of the book that has a cover is looked at afresh.
+    if (!Storage.writeFile(noCoverMarkerPath().c_str(), String("1"))) {
+      LOG_ERR("EBP", "Could not write %s", noCoverMarkerPath().c_str());
+    }
     return false;
   }
 

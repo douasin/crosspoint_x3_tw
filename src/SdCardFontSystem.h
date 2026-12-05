@@ -41,8 +41,9 @@ class SdCardFontSystem {
   /// Settings previews can defer retries so the displayed family list stays stable.
   void ensureLoaded(GfxRenderer& renderer, bool retryUnavailable = true);
 
-  // Frees the memory of the reading fonts' supplement files; see SdCardFontManager::unloadSupplements.
-  void unloadFontSupplements(GfxRenderer& renderer) { manager_.unloadSupplements(renderer); }
+  // Frees the memory of the reading fonts (every size loaded for book text) and of their supplement
+  // files, and removes them as fallbacks of the UI fonts. The UI font stays. ensureLoaded loads them again.
+  void unloadReadingFontsAndTheirSupplements(GfxRenderer& renderer) { unloadCpfonts(renderer); }
 
   static bool supportsUiFont(const SdCardFontFamilyInfo& family);
 

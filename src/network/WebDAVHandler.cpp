@@ -455,6 +455,7 @@ void WebDAVHandler::handleDelete(WebServer& s) {
   } else {
     file.close();
     if (removeBookFile(path.c_str())) {
+      if (library::isLibraryBookFile(path.c_str())) library::markLibraryIndexDirty();
       s.send(204);
     } else {
       s.send(500, "text/plain", "Failed to delete file");
@@ -552,6 +553,8 @@ void WebDAVHandler::handleMove(WebServer& s) {
     return;
   }
 
+  // A move may take a book out of the library, put one in, or replace one; a folder may hold some.
+  library::markLibraryIndexDirty();
   if (dstExists && !removeBookFile(dstPath.c_str())) {
     s.send(500, "text/plain", "Failed to remove destination");
     return;

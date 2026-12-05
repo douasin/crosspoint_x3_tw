@@ -49,7 +49,9 @@ class Epub {
   bool findContentOpfFile(std::string* contentOpfFile, ZipFile* sharedZip = nullptr) const;
   bool parseContentOpf(BookMetadataCache::BookMetadata& bookMetadata, bool writeSpineEntries = true,
                        bool metadataOnly = false, ZipFile* sharedZip = nullptr);
-  bool generateThumbBmpForCover(int height, const std::string& coverImageHref) const;
+  bool generateThumbBmpForCoverOrRememberBookHasNoCover(int height, const std::string& coverImageHref) const;
+  std::string noCoverMarkerPath() const;
+  bool isKnownToHaveNoCover() const;
   bool openProtection();
   bool parseTocNcxFile() const;
   bool parseTocNavFile() const;

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <HalStorage.h>
 #include <LibraryIndexFile.h>
 
 #include <cstdint>
@@ -13,6 +14,11 @@
 //
 // Entries with a recently opened file come first, most recent first; the rest
 // follow by name.
+//
+// The entries are not held in memory. They are kept in a file on the card, sorted by name, made
+// anew whenever the index has changed; what is drawn is read from it a row at a time. In memory
+// stay the places of the recently opened books' entries, a fixed number of them, and the files of
+// the one folder that is open.
 class LibraryBookShelf {
  public:
   struct Entry {
@@ -33,20 +39,25 @@ class LibraryBookShelf {
   };
 
   static constexpr uint8_t NOT_RECENT = 0xFF;
+  // As many recently opened books as RecentBooksStore keeps.
+  static constexpr size_t MAX_RECENT_ENTRIES = 10;
 
-  // Reads every record of `index` once and builds the entries. Closes any open folder.
-  void loadEntries(library::LibraryIndexFile& index);
+  // Makes the shelf file anew when the one on the card was not made from `index` as it is now,
+  // opens it, and finds the entries of the recently opened books. Closes any open folder.
+  // `index` must stay where it is, and open, for as long as entries are asked for.
+  void writeShelfFileWhenIndexChangedAndFindRecentEntries(library::LibraryIndexFile& index);
 
-  int entryCount() const { return static_cast<int>(entries_.size()); }
-  const Entry& entry(const int position) const { return entries_[static_cast<size_t>(position)]; }
-  bool isFolder(const int position) const { return entry(position).fileCount > 1; }
+  int entryCount() const { return entryCount_; }
+  // The entry shown at `position`; an empty one when the card could not be read.
+  Entry entry(int position);
+  bool isFolder(int position);
 
   // Loads the files of the folder entry at `position`, sorted by name.
   void openFolder(library::LibraryIndexFile& index, int position);
   void closeFolder();
   bool isFolderOpen() const { return openEntry_ >= 0; }
   int openEntryPosition() const { return openEntry_; }
-  const Entry& openFolderEntry() const { return entry(openEntry_); }
+  const Entry& openFolderEntry() const { return openFolderEntry_; }
   int fileCount() const { return static_cast<int>(files_.size()); }
   const File& file(const int position) const { return files_[static_cast<size_t>(position)]; }
   std::string filePath(int position) const;
@@ -59,8 +70,34 @@ class LibraryBookShelf {
   // A file name without its extension.
   static std::string withoutExtension(const std::string& fileName);
 
+  // One entry as the shelf file holds it.
+  struct StoredEntry {
+    // The first bytes of the entry's name, zero-filled: what the entries are sorted by.
+    char nameStart[24];
+    uint16_t folderId;
+    uint16_t fileCount;
+    // A book file of the entry: the one file, or any file of the folder.
+    uint16_t fileOrdinal;
+    uint16_t unused;
+  };
+
  private:
-  std::vector<Entry> entries_;
+  bool isShelfFileOfIndex(uint32_t indexFingerprint, uint32_t indexSize);
+  bool writeShelfFile(uint32_t indexFingerprint, uint32_t indexSize);
+  void findRecentEntries();
+  bool readStoredEntry(uint16_t filePosition, StoredEntry& out);
+  uint16_t filePositionOfRow(int row) const;
+  Entry entryOf(const StoredEntry& stored);
+
+  library::LibraryIndexFile* index_ = nullptr;
+  HalFile shelfFile_;
+  uint16_t entryCount_ = 0;
+  // The entries of the recently opened books, most recent first: where each sits in the shelf
+  // file, and the name, without extension, of the file that was opened.
+  uint8_t recentCount_ = 0;
+  uint16_t recentFilePositions_[MAX_RECENT_ENTRIES] = {};
+  std::string recentFiles_[MAX_RECENT_ENTRIES];
   std::vector<File> files_;
   int openEntry_ = -1;
+  Entry openFolderEntry_;
 };

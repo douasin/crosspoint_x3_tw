@@ -28,6 +28,11 @@ Kind kindOfBookAt(const std::string& bookPath);
 // "/a/1231_1260.epub" gives 1231, "/a/03_name.epub" gives 3.
 int leadingNumberOfFileAt(const std::string& bookPath);
 
+// What a chapter title calls its chapter, taken as written from the start of the title: "第三章"
+// of "第三章　某某", or a name such as "序章", "終章", "後記" that a title begins with. Empty when the
+// title begins with neither, so that the caller falls back on counting.
+std::string chapterLabelAtStartOf(const std::string& title);
+
 // Writes `value` as the naming of the folder at `folderPath`; an empty value removes the file.
 void storeForFolder(const std::string& folderPath, const std::string& value);
 

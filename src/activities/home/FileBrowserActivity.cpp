@@ -4,6 +4,7 @@
 #include <GfxRenderer.h>
 #include <HalStorage.h>
 #include <I18n.h>
+#include <LibraryBuilder.h>
 #include <Memory.h>
 #include <Utf8.h>
 
@@ -424,6 +425,9 @@ void FileBrowserActivity::deleteSelected() {
     }
 
     LOG_DBG("FileBrowser", "Attempting to delete: %s", fullPath.c_str());
+    // The library index lists books; a folder may hold some. Marked before removing, so that a
+    // folder removed only in part is covered too.
+    if (fullPath.back() == '/' || library::isLibraryBookFile(fullPath)) library::markLibraryIndexDirty();
     if (!removeDirFile(fullPath)) {
       LOG_ERR("FileBrowser", "Failed to delete: %s", fullPath.c_str());
       return;
@@ -512,6 +516,7 @@ void FileBrowserActivity::renameSelectedFile(const std::string& oldPath, const s
   }
 
   sleepImageChanged(newPath.c_str());
+  if (library::isLibraryBookFile(newPath)) library::markLibraryIndexDirty();
   RECENT_BOOKS.updatePath(oldPath, newPath, oldCachePath, newCachePath);
   if (APP_STATE.openEpubPath == oldPath) {
     APP_STATE.openEpubPath = newPath;

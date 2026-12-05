@@ -64,10 +64,10 @@ void LibrarySyncActivity::onEnter() {
   if (auto* fontCaches = renderer.getFontCacheManager()) {
     RenderLock lock(*this);
     fontCaches->releaseSdFontCaches();
-    // The supplements of the reading fonts too: this screen draws no book text, and the device
+    // The reading fonts and their supplements too: this screen draws no book text, and the device
     // restarts when it is left, which loads them again.
-    sdFontSystem.unloadFontSupplements(renderer);
-    LOG_DBG("LSYNC", "Free heap after SD font cache and supplement release: %d bytes", ESP.getFreeHeap());
+    sdFontSystem.unloadReadingFontsAndTheirSupplements(renderer);
+    LOG_DBG("LSYNC", "Free heap after SD font cache and reading font release: %d bytes", ESP.getFreeHeap());
   }
   WiFi.mode(WIFI_STA);
   state_ = State::WifiSelection;
