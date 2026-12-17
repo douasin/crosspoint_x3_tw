@@ -33,6 +33,8 @@ constexpr int DAYS_PER_WEEK = 7;
 constexpr int HOURS_PER_DAY = 24;
 // The folder a book's line gives when the book cannot be named.
 constexpr char UNNAMED_BOOK[] = "-";
+// How many of the books read longest the stats hold, however many books were read.
+constexpr int TOP_BOOK_COUNT = 16;
 
 struct BookSeconds {
   // The book's folder, without a leading slash, or UNNAMED_BOOK.
@@ -46,8 +48,11 @@ struct Stats {
   // Seconds read in each hour of each day of the week, Monday first, by the clock (not by the hour
   // a day begins at).
   std::array<std::array<uint32_t, HOURS_PER_DAY>, DAYS_PER_WEEK> secondsOfWeekdayHour{};
-  // The books read, longest first.
-  std::vector<BookSeconds> books;
+  // The topBookCount books read longest, longest first. None when bookListFailed.
+  std::array<BookSeconds, TOP_BOOK_COUNT> topBooks;
+  int topBookCount = 0;
+  // Set when the books could not be put together on the card.
+  bool bookListFailed = false;
   uint32_t totalSeconds = 0;
   // Today's day of the week, Monday being 0, and its day of the month, by the summary's clock.
   int weekdayToday = 0;

@@ -1252,6 +1252,9 @@ int SdCardFont::prewarm(TextGetter getter, const void* ctx, uint32_t textCount, 
 int SdCardFont::prewarmStyle(uint8_t styleIdx, const uint32_t* codepoints, uint32_t cpCount, bool metadataOnly,
                              bool loadKernLig, bool accumulate) {
   auto& s = styleData(styleIdx);
+  // What was asked for, before the resident glyphs are merged into it below.
+  const uint32_t* const requestedCodepoints = codepoints;
+  const uint32_t requestedCount = cpCount;
 
   // Idle-prewarm hit: mini data persists across PrewarmScopes (resetStyleMiniData
   // keeps it), so when the previous scope -- typically the idle prewarm of this
@@ -1416,6 +1419,26 @@ int SdCardFont::prewarmStyle(uint8_t styleIdx, const uint32_t* codepoints, uint3
     return missed;
   }
 
+  // A rebuild that only adds to the resident glyphs takes those from memory and reads from the
+  // card the added ones alone. For that the resident glyphs and their intervals are set aside
+  // while the arrays are laid out anew; the bitmap bytes stay where they are and the added
+  // glyphs' bytes go after them. Without the memory to set them aside, everything is read.
+  std::unique_ptr<EpdGlyph[]> residentGlyphs;
+  std::unique_ptr<EpdUnicodeInterval[]> residentIntervals;
+  const uint32_t residentIntervalCount = s.miniIntervalCount;
+  const uint32_t residentBitmapBytes = metadataOnly ? 0 : s.miniBitmapUsed;
+  if (unionCps && s.miniGlyphCount > 0 && s.miniMetadataOnly == metadataOnly) {
+    residentGlyphs = makeUniqueNoThrow<EpdGlyph[]>(s.miniGlyphCount);
+    residentIntervals = makeUniqueNoThrow<EpdUnicodeInterval[]>(residentIntervalCount);
+    if (residentGlyphs && residentIntervals) {
+      memcpy(residentGlyphs.get(), s.miniGlyphs, s.miniGlyphCount * sizeof(EpdGlyph));
+      memcpy(residentIntervals.get(), s.miniIntervals, residentIntervalCount * sizeof(EpdUnicodeInterval));
+    } else {
+      residentGlyphs.reset();
+    }
+  }
+  const bool keepsResidentGlyphs = residentGlyphs != nullptr;
+
   // Build mini intervals from sorted codepoints. Reset counts and fall back to the
   // stub until the rebuild completes, but KEEP the existing buffers (keep-if-fits
   // reuse) — the free-and-realloc-per-page pattern here was a primary fragmenter.
@@ -1453,6 +1476,21 @@ int SdCardFont::prewarmStyle(uint8_t styleIdx, const uint32_t* codepoints, uint3
   }
   s.miniGlyphCount = validCount;
 
+  // A glyph that was resident is copied, and marked by a global index below zero as not to be read.
+  for (uint32_t i = 0; i < validCount && keepsResidentGlyphs; i++) {
+    const uint32_t cp = mappings[i].codepoint;
+    for (uint32_t iv = 0; iv < residentIntervalCount; iv++) {
+      const EpdUnicodeInterval& interval = residentIntervals[iv];
+      if (cp < interval.first) break;  // intervals sorted ascending
+      if (cp > interval.last) continue;
+      s.miniGlyphs[i] = residentGlyphs[interval.offset + (cp - interval.first)];
+      mappings[i].globalIndex = -1;
+      break;
+    }
+  }
+  residentGlyphs.reset();
+  residentIntervals.reset();
+
   // Build sorted read order for sequential I/O
   auto readOrder = makeUniqueNoThrow<uint32_t[]>(validCount);
   if (!readOrder) {
@@ -1484,6 +1522,7 @@ int SdCardFont::prewarmStyle(uint8_t styleIdx, const uint32_t* codepoints, uint3
   for (uint32_t i = 0; i < validCount; i++) {
     uint32_t mapIdx = readOrder[i];
     int32_t gIdx = mappings[mapIdx].globalIndex;
+    if (gIdx < 0) continue;  // kept from the resident glyphs
 
     uint32_t fileOff = s.glyphsFileOffset + static_cast<uint32_t>(gIdx) * sizeof(EpdGlyph);
     if (gIdx != lastReadIndex + 1) {
@@ -1505,11 +1544,42 @@ int SdCardFont::prewarmStyle(uint8_t styleIdx, const uint32_t* codepoints, uint3
     lastReadIndex = gIdx;
   }
 
-  // Mapping is no longer needed once glyph metadata has been read.
-  mappings.reset();
+  // Mapping is no longer needed once glyph metadata has been read, unless it says which glyphs were kept.
+  if (!keepsResidentGlyphs) mappings.reset();
   uint32_t totalBitmapSize = 0;
 
+  if (!metadataOnly && keepsResidentGlyphs) {
+    totalBitmapSize = residentBitmapBytes;
+    for (uint32_t i = 0; i < validCount; i++) {
+      if (mappings[i].globalIndex >= 0) totalBitmapSize += s.miniGlyphs[i].dataLength;
+    }
+    s.measuredBytesPerGlyph = (totalBitmapSize + validCount - 1) / validCount;
+    if (totalBitmapSize > s.miniBitmapCapacity) {
+      // Some room to spare, so that the next few added glyphs do not move the bytes again. Less
+      // than the quarter of the capacity whose lying unused gets the arena released as underused.
+      uint32_t grownCapacity = totalBitmapSize + totalBitmapSize / 8;
+      uint8_t* grown = psramNewArray<uint8_t>(grownCapacity);
+      if (!grown) {
+        grownCapacity = totalBitmapSize;
+        grown = psramNewArray<uint8_t>(grownCapacity);
+      }
+      if (!grown) {
+        // No room for the resident bytes and their larger copy at once. The resident glyphs are
+        // given up and only what was asked for is read: adding to them without end is what
+        // outgrew the memory.
+        file.close();
+        freeStyleMiniData(s);
+        return prewarmStyle(styleIdx, requestedCodepoints, requestedCount, metadataOnly, loadKernLig, accumulate);
+      }
+      memcpy(grown, s.miniBitmap, residentBitmapBytes);
+      psramDeleteArray(s.miniBitmap);
+      s.miniBitmap = grown;
+      s.miniBitmapCapacity = grownCapacity;
+    }
+  }
+
   if (!metadataOnly) {
+    if (!keepsResidentGlyphs) {
     // Compute total bitmap size
     for (uint32_t i = 0; i < validCount; i++) {
       totalBitmapSize += s.miniGlyphs[i].dataLength;
@@ -1556,6 +1626,7 @@ int SdCardFont::prewarmStyle(uint8_t styleIdx, const uint32_t* codepoints, uint3
       freeStyleMiniData(s);
       return PREWARM_ARENA_TOO_LARGE;
     }
+    }
     s.miniBitmapUsed = totalBitmapSize;  // underuse-hysteresis signal for the next cache miss
 
     if (!readOrder) {
@@ -1572,11 +1643,12 @@ int SdCardFont::prewarmStyle(uint8_t styleIdx, const uint32_t* codepoints, uint3
     std::sort(readOrder.get(), readOrder.get() + validCount,
               [&](uint32_t a, uint32_t b) { return s.miniGlyphs[a].dataOffset < s.miniGlyphs[b].dataOffset; });
 
-    uint32_t miniBitmapOffset = 0;
+    uint32_t miniBitmapOffset = keepsResidentGlyphs ? residentBitmapBytes : 0;
     uint32_t lastBitmapEnd = UINT32_MAX;
     for (uint32_t i = 0; i < validCount; i++) {
       uint32_t mapIdx = readOrder[i];
       EpdGlyph& glyph = s.miniGlyphs[mapIdx];
+      if (keepsResidentGlyphs && mappings[mapIdx].globalIndex < 0) continue;  // its bytes are in place
 
       if (glyph.dataLength == 0) {
         glyph.dataOffset = miniBitmapOffset;

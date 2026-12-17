@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <memory>
@@ -32,8 +33,9 @@ constexpr char ROTATION_DIR[] = "/sleep";
 constexpr char ROTATION_HIDDEN_DIR[] = "/.sleep";
 // Images kept on the card but left out of the rotation.
 constexpr char OFF_DIR[] = "/sleep_off";
-constexpr size_t MAX_ENTRIES = 64;
 constexpr size_t MAX_FILE_NAME_LEN = 256;
+// How many stored previews are removed before the folder is looked through again.
+constexpr size_t PREVIEWS_REMOVED_PER_PASS = 16;
 
 // Layout. The picture takes this share of the screen height; the actions sit below it.
 constexpr int PICTURE_AREA_PERCENT = 80;
@@ -93,10 +95,22 @@ constexpr char PREVIEW_DIR[] = "/.crosspoint/wallpaper_previews";
 // "WPP1": changes whenever the layout of a stored preview does.
 constexpr uint32_t PREVIEW_FORMAT = 0x31505057;
 
+// The number a stored preview is named by.
+uint32_t previewKeyOf(const std::string& imagePath) {
+  return static_cast<uint32_t>(std::hash<std::string>{}(imagePath));
+}
+
 std::string previewPathOf(const std::string& imagePath) {
   char name[16];
-  snprintf(name, sizeof(name), "/%08x.bin", static_cast<unsigned>(std::hash<std::string>{}(imagePath)));
+  snprintf(name, sizeof(name), "/%08x.bin", static_cast<unsigned>(previewKeyOf(imagePath)));
   return std::string(PREVIEW_DIR) + name;
+}
+
+// True when `name` is how previewPathOf names a file; `key` is then the number in it.
+bool isPreviewFileName(const char* name, uint32_t& key) {
+  char* end = nullptr;
+  key = static_cast<uint32_t>(strtoul(name, &end, 16));
+  return end == name + 8 && strcmp(end, ".bin") == 0;
 }
 
 // A name in `dir` that no file there uses: `name` itself, or `name` with _2, _3, ... before the extension.
@@ -130,45 +144,52 @@ void WallpaperImagesActivity::appendImagesIn(const char* dirPath, const Place pl
     LOG_ERR("WPI", "OOM: file name buffer");
     return;
   }
-  const size_t firstNew = entries_.size();
-  for (auto file = dir.openNextFile(); file && entries_.size() < MAX_ENTRIES; file = dir.openNextFile()) {
+  for (auto file = dir.openNextFile(); file; file = dir.openNextFile()) {
     if (file.isDirectory()) continue;
     file.getName(name.get(), MAX_FILE_NAME_LEN);
     if (name[0] == '\0' || name[0] == '.' || !FsHelpers::hasBmpExtension(name.get())) continue;
     Bitmap bitmap(file);
     if (bitmap.parseHeaders() != BmpReaderError::Ok) continue;
-    entries_.push_back(Entry{name.get(), place, slotIndex});
+    const Entry entry{name.get(), place, slotIndex};
+    const int serverRank = library_sync::fetchedWallpaperRankOf(entry.name);
+    images_.append(entry,
+                   serverRank < 0 ? WallpaperImageList::NO_SERVER_RANK
+                                  : static_cast<uint16_t>(std::min<int>(serverRank, WallpaperImageList::NO_SERVER_RANK - 1)),
+                   previewKeyOf(pathOf(entry)));
   }
-  std::sort(entries_.begin() + static_cast<std::ptrdiff_t>(firstNew), entries_.end(),
-            [](const Entry& a, const Entry& b) { return a.name < b.name; });
 }
 
 void WallpaperImagesActivity::loadEntries() {
-  entries_.clear();
   fixedPath_ = fixed_sleep_image::path();
+  // The list puts the images that came from the server first, in the server's order, and the others in
+  // the order of the folders below, by name within a folder.
+  images_.closeAndRemoveFilesAndStartBuilding();
   appendImagesIn(ROTATION_HIDDEN_DIR, Place::RotationHidden);
   appendImagesIn(ROTATION_DIR, Place::Rotation);
   for (int slot = 0; slot < wallpaper_slots::SLOT_COUNT; ++slot) {
     appendImagesIn(wallpaper_slots::dirOf(slot).c_str(), Place::Slot, slot);
   }
   appendImagesIn(OFF_DIR, Place::Off);
-  // Images that came from the server go first, in the server's order; the others keep the order above.
-  const std::vector<std::string> serverOrder = library_sync::fetchedWallpaperNames();
-  const auto rankOf = [&serverOrder](const Entry& entry) {
-    return std::find(serverOrder.begin(), serverOrder.end(), entry.name) - serverOrder.begin();
-  };
-  std::stable_sort(entries_.begin(), entries_.end(),
-                   [&rankOf](const Entry& a, const Entry& b) { return rankOf(a) < rankOf(b); });
-  const int count = static_cast<int>(entries_.size());
-  shownIndex_ = count == 0 ? 0 : std::min(shownIndex_, count - 1);
+  listFailed_ = !images_.sortAndFinishBuilding();
+  entryCount_ = static_cast<int>(images_.count());
+  setShownIndexAndReadShownEntry(entryCount_ == 0 ? 0 : std::min(shownIndex_, entryCount_ - 1));
   selectedAction_ = 0;
   pictureStale_ = true;
 }
 
+void WallpaperImagesActivity::setShownIndexAndReadShownEntry(const int index) {
+  Entry entry;
+  if (entryCount_ > 0 && !images_.readImageAt(static_cast<uint32_t>(index), entry)) {
+    LOG_ERR("WPI", "Could not read image %d of the list", index);
+  }
+  const std::lock_guard<std::mutex> lock(shownEntryMutex_);
+  shownIndex_ = index;
+  shownEntry_ = std::move(entry);
+}
+
 void WallpaperImagesActivity::showEntryNamed(const std::string& name) {
-  const auto found =
-      std::find_if(entries_.begin(), entries_.end(), [&name](const Entry& entry) { return entry.name == name; });
-  if (found != entries_.end()) shownIndex_ = static_cast<int>(found - entries_.begin());
+  const int position = images_.positionOfName(name);
+  if (position >= 0) setShownIndexAndReadShownEntry(position);
 }
 
 std::string WallpaperImagesActivity::pathOf(const Entry& entry) const {
@@ -275,7 +296,7 @@ void WallpaperImagesActivity::confirmAndDeleteEntry(const Entry& entry) {
 }
 
 void WallpaperImagesActivity::runAction(const Action action) {
-  const Entry entry = entries_[shownIndex_];
+  const Entry entry = shownEntry_;
   switch (action) {
     case Action::MoveTo:
       showMoveTargets(entry);
@@ -305,7 +326,7 @@ void WallpaperImagesActivity::loop() {
     finish();
     return;
   }
-  const int count = static_cast<int>(entries_.size());
+  const int count = entryCount_;
   if (count == 0) return;
 
   if (!pictureStale_ && !trueGreysDue_ && !trueGreysOnScreen_ && millis() - picturePaintedAt_ >= TRUE_GREYS_DELAY_MS) {
@@ -315,7 +336,7 @@ void WallpaperImagesActivity::loop() {
 
   // Left of the first image is the last one.
   if (mappedInput.wasReleased(MappedInputManager::Button::Left) && count > 1) {
-    shownIndex_ = shownIndex_ > 0 ? shownIndex_ - 1 : count - 1;
+    setShownIndexAndReadShownEntry(shownIndex_ > 0 ? shownIndex_ - 1 : count - 1);
     selectedAction_ = 0;
     pictureStale_ = true;
     requestUpdate();
@@ -323,13 +344,13 @@ void WallpaperImagesActivity::loop() {
   }
   // Right of the last image is the first one.
   if (mappedInput.wasReleased(MappedInputManager::Button::Right) && count > 1) {
-    shownIndex_ = shownIndex_ < count - 1 ? shownIndex_ + 1 : 0;
+    setShownIndexAndReadShownEntry(shownIndex_ < count - 1 ? shownIndex_ + 1 : 0);
     selectedAction_ = 0;
     pictureStale_ = true;
     requestUpdate();
     return;
   }
-  const auto actions = actionsFor(isFixed(entries_[shownIndex_]));
+  const auto actions = actionsFor(isFixed(shownEntry_));
   const int actionCount = static_cast<int>(actions.size());
   if (mappedInput.wasReleased(MappedInputManager::Button::Up)) {
     selectedAction_ = (selectedAction_ + actionCount - 1) % actionCount;
@@ -349,13 +370,14 @@ void WallpaperImagesActivity::loop() {
 void WallpaperImagesActivity::render(RenderLock&&) {
   const int pageWidth = renderer.getScreenWidth();
   const int pageHeight = renderer.getScreenHeight();
-  const int count = static_cast<int>(entries_.size());
+  const int count = entryCount_;
   const int pictureAreaHeight = pageHeight * PICTURE_AREA_PERCENT / 100;
   const int hintsHeight = UITheme::getInstance().getMetrics().buttonHintsHeight;
 
   if (count == 0) {
     renderer.clearScreen();
-    renderer.drawCenteredText(UI_12_FONT_ID, pageHeight / 2, tr(STR_WALLPAPER_NO_IMAGES));
+    renderer.drawCenteredText(UI_12_FONT_ID, pageHeight / 2,
+                              listFailed_ ? tr(STR_WALLPAPER_LIST_FAILED) : tr(STR_WALLPAPER_NO_IMAGES));
     const auto labels = mappedInput.mapLabels(tr(STR_BACK), "", "", "");
     GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
     renderer.displayBuffer(HalDisplay::FAST_REFRESH);
@@ -367,8 +389,14 @@ void WallpaperImagesActivity::render(RenderLock&&) {
   // Everything this frame shows is taken here, once. The stale mark is taken and cleared in the same step, so
   // a key pressed while this frame is painted marks the picture stale again for the next frame.
   const bool pictureStale = pictureStale_.exchange(false);
-  const int shownIndex = shownIndex_;
-  const Shown shown{entries_[shownIndex], shownIndex, count, selectedAction_, isFixed(entries_[shownIndex])};
+  Entry shownEntry;
+  int shownIndex;
+  {
+    const std::lock_guard<std::mutex> lock(shownEntryMutex_);
+    shownEntry = shownEntry_;
+    shownIndex = shownIndex_;
+  }
+  const Shown shown{shownEntry, shownIndex, count, selectedAction_, isFixed(shownEntry)};
   if (!pictureStale && trueGreysDue_) {
     trueGreysDue_ = false;
     trueGreysOnScreen_ = true;
@@ -518,21 +546,31 @@ void WallpaperImagesActivity::storeKeptPreview() {
 }
 
 // Removes the stored previews that belong to no image in the list any more.
-void WallpaperImagesActivity::removePreviewsWithoutImage() const {
-  auto dir = Storage.open(PREVIEW_DIR);
-  if (!dir || !dir.isDirectory()) return;
-  std::vector<std::string> wanted;
-  wanted.reserve(entries_.size());
-  for (const auto& entry : entries_) wanted.push_back(previewPathOf(pathOf(entry)));
-  std::vector<std::string> unwanted;
-  char name[32];
-  for (auto file = dir.openNextFile(); file; file = dir.openNextFile()) {
-    if (file.isDirectory()) continue;
-    file.getName(name, sizeof(name));
-    const std::string path = std::string(PREVIEW_DIR) + "/" + name;
-    if (std::find(wanted.begin(), wanted.end(), path) == wanted.end()) unwanted.push_back(path);
+void WallpaperImagesActivity::removePreviewsWithoutImage() {
+  // Without the list every preview would look like one that belongs to no image.
+  if (listFailed_) return;
+  // A few at a time, the folder closed while they are removed, until a pass finds less than its fill.
+  while (true) {
+    auto dir = Storage.open(PREVIEW_DIR);
+    if (!dir || !dir.isDirectory()) return;
+    std::string unwanted[PREVIEWS_REMOVED_PER_PASS];
+    size_t unwantedCount = 0;
+    char name[32];
+    for (auto file = dir.openNextFile(); file && unwantedCount < PREVIEWS_REMOVED_PER_PASS; file = dir.openNextFile()) {
+      if (file.isDirectory()) continue;
+      file.getName(name, sizeof(name));
+      uint32_t key = 0;
+      if (isPreviewFileName(name, key) && images_.hasPreviewKey(key)) continue;
+      unwanted[unwantedCount++] = std::string(PREVIEW_DIR) + "/" + name;
+    }
+    dir.close();
+    size_t removedCount = 0;
+    for (size_t i = 0; i < unwantedCount; ++i) {
+      if (Storage.remove(unwanted[i].c_str())) removedCount++;
+    }
+    // A pass that removed nothing would find the same files again.
+    if (unwantedCount < PREVIEWS_REMOVED_PER_PASS || removedCount == 0) return;
   }
-  for (const auto& path : unwanted) Storage.remove(path.c_str());
 }
 
 void WallpaperImagesActivity::drawPictureAndCaptionsAndKeepNewPreview(const Shown& shown, const int pageWidth,

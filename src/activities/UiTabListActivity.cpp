@@ -60,6 +60,7 @@ void UiTabListActivity::moveRingTo(const int ringIndex) {
   closeSwipeDelete();
 #endif
   activeNav().requestSelection(ringIndex);
+  selectionMovedSinceRender = true;
   requestUpdate();
 }
 

@@ -4,11 +4,14 @@
 #include <cstdlib>
 #include <string>
 
+#include <FixedRecordCardSorter.h>
 #include <HalStorage.h>
 #include <Logging.h>
+#include <ZipFile.h>
 
 #include <cstdio>
 #include <memory>
+#include <optional>
 
 #include "sync/LineListFile.h"
 #include "util/ReadingLog.h"
@@ -93,20 +96,183 @@ void addSecondsInHour(reading_stats::Stats& stats, const int64_t epoch, const Ru
   stats.secondsOfWeekdayHour[static_cast<size_t>(weekday)][static_cast<size_t>(hour)] += seconds;
 }
 
-void addSecondsOfBook(reading_stats::Stats& stats, const std::string& folder, const uint32_t seconds) {
-  for (auto& book : stats.books) {
-    if (book.folder == folder) {
-      book.seconds += seconds;
-      return;
-    }
-  }
-  stats.books.push_back(reading_stats::BookSeconds{folder, seconds});
+// Seconds added for a book. The book's folder is in the names file; two adds are for the same book
+// when the hash and the length of their folders are the same.
+struct BookAdd {
+  uint64_t folderHash;
+  uint32_t folderOffset;
+  uint32_t seconds;
+  // Counts the adds, from 0.
+  uint32_t sequence;
+  uint16_t folderLength;
+  uint16_t unused;
+};
+
+// What was added for one book in all.
+struct BookTotal {
+  // The sequence of the first add for the book.
+  uint32_t firstSequence;
+  uint32_t seconds;
+  uint32_t folderOffset;
+  uint16_t folderLength;
+  uint16_t unused;
+};
+
+bool isBookAddBefore(const void* a, const void* b) {
+  const auto* first = static_cast<const BookAdd*>(a);
+  const auto* second = static_cast<const BookAdd*>(b);
+  if (first->folderHash != second->folderHash) return first->folderHash < second->folderHash;
+  if (first->folderLength != second->folderLength) return first->folderLength < second->folderLength;
+  return first->sequence < second->sequence;
 }
 
+bool isBookTotalBefore(const void* a, const void* b) {
+  return static_cast<const BookTotal*>(a)->firstSequence < static_cast<const BookTotal*>(b)->firstSequence;
+}
+
+// Seconds per book, added up on the card: however many books and adds there are, the memory used
+// is that of the card sorter. Use: add() every count of seconds, then one of the two visits, once.
+class BookSecondsOnCard {
+ public:
+  BookSecondsOnCard() {
+    removeFiles();
+    adds.emplace(sizeof(BookAdd), isBookAddBefore, BOOK_ADD_RUNS_PATH);
+    failed = !adds->isReady() || !Storage.openFileForWrite("RSTAT", BOOK_NAMES_PATH, namesFile);
+  }
+  ~BookSecondsOnCard() {
+    adds.reset();
+    if (namesFile) namesFile.close();
+    removeFiles();
+  }
+  BookSecondsOnCard(const BookSecondsOnCard&) = delete;
+  BookSecondsOnCard& operator=(const BookSecondsOnCard&) = delete;
+
+  // A failure here shows as a failed visit.
+  void add(const std::string& folder, const uint32_t seconds) {
+    if (failed) return;
+    BookAdd record{};
+    record.folderHash = ZipFile::fnvHash64(folder.data(), folder.size());
+    record.folderOffset = namesSize;
+    record.seconds = seconds;
+    record.sequence = addCount;
+    record.folderLength = static_cast<uint16_t>(folder.size());
+    if (folder.size() > UINT16_MAX || namesFile.write(folder.data(), folder.size()) != folder.size() ||
+        !adds->addRecordAndWriteRunWhenFull(&record)) {
+      failed = true;
+      return;
+    }
+    namesSize += record.folderLength;
+    addCount++;
+  }
+
+  // Calls visit(folder, seconds in all, sequence of the book's first add) for every book, in no
+  // order that matters. False when the card failed; some books may have been visited by then.
+  template <typename Visit>
+  bool sortAddsAndVisitEachBook(Visit visit) {
+    std::string folder;
+    return sortAddsAndVisitEachTotal([&](const BookTotal& total) {
+      if (!readFolderOf(total, folder)) return false;
+      visit(folder, total.seconds, total.firstSequence);
+      return true;
+    });
+  }
+
+  // The same, the books in the order of their first adds.
+  template <typename Visit>
+  bool sortAddsAndVisitEachBookInOrderOfFirstAdd(Visit visit) {
+    FixedRecordCardSorter totals(sizeof(BookTotal), isBookTotalBefore, BOOK_TOTAL_RUNS_PATH);
+    if (!totals.isReady()) return false;
+    if (!sortAddsAndVisitEachTotal(
+            [&](const BookTotal& total) { return totals.addRecordAndWriteRunWhenFull(&total); })) {
+      return false;
+    }
+    HalFile totalsFile;
+    if (!Storage.openFileForWrite("RSTAT", BOOK_TOTALS_PATH, totalsFile) ||
+        !totals.writeSortedRecordsAndRemoveRunFile(totalsFile)) {
+      return false;
+    }
+    const uint32_t totalCount = totals.recordCount();
+    BookTotal records[RECORDS_PER_READ];
+    std::string folder;
+    for (uint32_t first = 0; first < totalCount; first += RECORDS_PER_READ) {
+      const uint32_t readCount = std::min(RECORDS_PER_READ, totalCount - first);
+      const size_t byteCount = readCount * sizeof(BookTotal);
+      if (!totalsFile.seek(first * sizeof(BookTotal)) || totalsFile.read(records, byteCount) != static_cast<int>(byteCount)) {
+        return false;
+      }
+      for (uint32_t i = 0; i < readCount; ++i) {
+        if (!readFolderOf(records[i], folder)) return false;
+        visit(folder, records[i].seconds, records[i].firstSequence);
+      }
+    }
+    return true;
+  }
+
+ private:
+  static constexpr char BOOK_NAMES_PATH[] = "/.crosspoint/reading_stats_books.names";
+  static constexpr char BOOK_ADDS_PATH[] = "/.crosspoint/reading_stats_books.adds";
+  static constexpr char BOOK_ADD_RUNS_PATH[] = "/.crosspoint/reading_stats_books.adds.runs";
+  static constexpr char BOOK_TOTALS_PATH[] = "/.crosspoint/reading_stats_books.totals";
+  static constexpr char BOOK_TOTAL_RUNS_PATH[] = "/.crosspoint/reading_stats_books.totals.runs";
+  static constexpr uint32_t RECORDS_PER_READ = 16;
+
+  static void removeFiles() {
+    for (const char* path : {BOOK_NAMES_PATH, BOOK_ADDS_PATH, BOOK_ADD_RUNS_PATH, BOOK_TOTALS_PATH, BOOK_TOTAL_RUNS_PATH}) {
+      if (Storage.exists(path)) Storage.remove(path);
+    }
+  }
+
+  bool readFolderOf(const BookTotal& total, std::string& folder) {
+    folder.resize(total.folderLength);
+    return namesFile.seek(total.folderOffset) &&
+           namesFile.read(folder.data(), total.folderLength) == static_cast<int>(total.folderLength);
+  }
+
+  // Sorts the adds so that those of a book lie together and calls visitTotal(total), which says
+  // whether to go on, for every book.
+  template <typename VisitTotal>
+  bool sortAddsAndVisitEachTotal(VisitTotal visitTotal) {
+    HalFile addsFile;
+    const bool sorted = !failed && Storage.openFileForWrite("RSTAT", BOOK_ADDS_PATH, addsFile) &&
+                        adds->writeSortedRecordsAndRemoveRunFile(addsFile);
+    adds.reset();
+    if (!sorted) return false;
+    BookAdd records[RECORDS_PER_READ];
+    BookTotal total{};
+    uint64_t folderHashOfTotal = 0;
+    bool totalStarted = false;
+    for (uint32_t first = 0; first < addCount; first += RECORDS_PER_READ) {
+      const uint32_t readCount = std::min(RECORDS_PER_READ, addCount - first);
+      const size_t byteCount = readCount * sizeof(BookAdd);
+      if (!addsFile.seek(first * sizeof(BookAdd)) || addsFile.read(records, byteCount) != static_cast<int>(byteCount)) {
+        return false;
+      }
+      for (uint32_t i = 0; i < readCount; ++i) {
+        const BookAdd& add = records[i];
+        if (totalStarted && add.folderHash == folderHashOfTotal && add.folderLength == total.folderLength) {
+          total.seconds += add.seconds;
+          continue;
+        }
+        if (totalStarted && !visitTotal(total)) return false;
+        total = BookTotal{add.sequence, add.seconds, add.folderOffset, add.folderLength, 0};
+        folderHashOfTotal = add.folderHash;
+        totalStarted = true;
+      }
+    }
+    return !totalStarted || visitTotal(total);
+  }
+
+  std::optional<FixedRecordCardSorter> adds;
+  HalFile namesFile;
+  uint32_t namesSize = 0;
+  uint32_t addCount = 0;
+  bool failed = false;
+};
+
 // Adds the stretches of the reading log to `stats`: every gap counts up to the pause the rule
-// allows, at the moment of the page it began at. A book of the log goes by its folder, which is
-// how the summary names the books it knows; one the summary does not have is new to the list.
-void addReadingLog(reading_stats::Stats& stats, const int64_t today, const Rule& rule) {
+// allows, at the moment of the page it began at. A book of the log goes to `books` by its folder,
+// which is how the summary names the books it knows.
+void addReadingLog(reading_stats::Stats& stats, const int64_t today, const Rule& rule, BookSecondsOnCard& books) {
   LineReader log;
   if (!log.open(reading_log::LOG_PATH)) return;
   std::string line;
@@ -130,17 +296,17 @@ void addReadingLog(reading_stats::Stats& stats, const int64_t today, const Rule&
     if (*at != ' ') continue;
     const std::string path = at + 1;
     const size_t slash = path.find_last_of('/');
-    if (slash != std::string::npos) addSecondsOfBook(stats, path.substr(0, slash), secondsOfStretch);
+    if (slash != std::string::npos) books.add(path.substr(0, slash), secondsOfStretch);
   }
 }
 
 // Fills `stats` from the summary on the card, for the moment `nowEpoch`. With `ruleGiven` the days
 // are laid out by that rule and the summary's own is passed over, so a card without a summary still
 // gives empty stats; without it they are laid out by the rule the summary's first line gives.
-// `rule` and `today` get the rule used and the day `nowEpoch` belongs to under it. False when
-// there is no rule to go by.
+// `rule` and `today` get the rule used and the day `nowEpoch` belongs to under it; the seconds of
+// each book the summary names go to `books`. False when there is no rule to go by.
 bool readSummary(const int64_t nowEpoch, const Rule* ruleGiven, reading_stats::Stats& stats, Rule& rule,
-                 int64_t& today) {
+                 int64_t& today, BookSecondsOnCard& books) {
   using namespace reading_stats;
   stats = Stats{};
   bool ruleKnown = false;
@@ -184,15 +350,16 @@ bool readSummary(const int64_t nowEpoch, const Rule* ruleGiven, reading_stats::S
     } else if (line.rfind("K ", 0) == 0) {
       char* at = nullptr;
       const uint32_t seconds = static_cast<uint32_t>(std::strtoul(line.c_str() + 2, &at, 10));
-      if (*at == ' ' && at[1] != '\0') stats.books.push_back(BookSeconds{at + 1, seconds});
+      if (*at == ' ' && at[1] != '\0') books.add(at + 1, seconds);
     }
   }
   return ruleKnown;
 }
 
-// Writes `stats`, laid out for the day `today` under `rule`, as the summary on the card. False
-// when the card did not take it; the summary that was there is then still there.
-bool writeSummary(const reading_stats::Stats& stats, const Rule& rule, const int64_t today) {
+// Writes `stats`, laid out for the day `today` under `rule`, and the seconds of each book in
+// `books`, as the summary on the card. False when the card did not take it; the summary that was
+// there is then still there.
+bool writeSummary(const reading_stats::Stats& stats, const Rule& rule, const int64_t today, BookSecondsOnCard& books) {
   using namespace reading_stats;
   HalFile file;
   if (!Storage.openFileForWrite("RSTAT", SUMMARY_BEING_WRITTEN_PATH, file)) return false;
@@ -221,9 +388,11 @@ bool writeSummary(const reading_stats::Stats& stats, const Rule& rule, const int
       writeLine(line);
     }
   }
-  for (const auto& book : stats.books) {
-    writeLine("K " + std::to_string(book.seconds) + " " + book.folder + "\n");
-  }
+  const bool booksVisited = books.sortAddsAndVisitEachBookInOrderOfFirstAdd(
+      [&](const std::string& folder, const uint32_t seconds, uint32_t) {
+        writeLine("K " + std::to_string(seconds) + " " + folder + "\n");
+      });
+  written = written && booksVisited;
   file.close();
   if (written && Storage.replaceFile(SUMMARY_BEING_WRITTEN_PATH, SUMMARY_PATH)) return true;
   Storage.remove(SUMMARY_BEING_WRITTEN_PATH);
@@ -235,10 +404,28 @@ bool writeSummary(const reading_stats::Stats& stats, const Rule& rule, const int
 bool reading_stats::load(const int64_t nowEpoch, Stats& stats) {
   Rule rule;
   int64_t today = 0;
-  if (!readSummary(nowEpoch, nullptr, stats, rule, today)) return false;
-  addReadingLog(stats, today, rule);
-  std::stable_sort(stats.books.begin(), stats.books.end(),
-                   [](const BookSeconds& a, const BookSeconds& b) { return a.seconds > b.seconds; });
+  BookSecondsOnCard books;
+  if (!readSummary(nowEpoch, nullptr, stats, rule, today, books)) return false;
+  addReadingLog(stats, today, rule, books);
+  // Of two books read equally long, the one added first stands first.
+  uint32_t firstSequences[TOP_BOOK_COUNT];
+  stats.bookListFailed = !books.sortAddsAndVisitEachBook(
+      [&](const std::string& folder, const uint32_t seconds, const uint32_t firstSequence) {
+        int place = stats.topBookCount;
+        while (place > 0 && (seconds > stats.topBooks[place - 1].seconds ||
+                             (seconds == stats.topBooks[place - 1].seconds && firstSequence < firstSequences[place - 1]))) {
+          place--;
+        }
+        if (place == TOP_BOOK_COUNT) return;
+        if (stats.topBookCount < TOP_BOOK_COUNT) stats.topBookCount++;
+        for (int i = stats.topBookCount - 1; i > place; --i) {
+          stats.topBooks[i] = std::move(stats.topBooks[i - 1]);
+          firstSequences[i] = firstSequences[i - 1];
+        }
+        stats.topBooks[place] = BookSeconds{folder, seconds};
+        firstSequences[place] = firstSequence;
+      });
+  if (stats.bookListFailed) stats.topBookCount = 0;
   return true;
 }
 
@@ -252,9 +439,10 @@ bool reading_stats::mergeLogIntoSummaryAndRemoveLog(const int64_t nowEpoch) {
   const Rule ruleGiven = ruleOfDevice();
   Rule rule;
   int64_t today = 0;
-  readSummary(nowEpoch, &ruleGiven, *stats, rule, today);
-  addReadingLog(*stats, today, rule);
-  if (!writeSummary(*stats, rule, today)) {
+  BookSecondsOnCard books;
+  readSummary(nowEpoch, &ruleGiven, *stats, rule, today, books);
+  addReadingLog(*stats, today, rule, books);
+  if (!writeSummary(*stats, rule, today, books)) {
     LOG_ERR("RSTAT", "Could not write the summary; the log is kept");
     return false;
   }

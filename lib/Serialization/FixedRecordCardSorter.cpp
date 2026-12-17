@@ -11,6 +11,7 @@ FixedRecordCardSorter::FixedRecordCardSorter(const size_t recordSize, const IsBe
     : recordSize(recordSize),
       isBefore(isBefore),
       runFilePath(std::move(runFilePath)),
+      mergedRunFilePath(this->runFilePath + ".merged"),
       // One record more than a run: the last slot is the record held aside while sorting.
       run(makeUniqueNoThrow<uint8_t[]>((RECORDS_PER_RUN + 1) * recordSize)) {}
 
@@ -21,6 +22,8 @@ FixedRecordCardSorter::~FixedRecordCardSorter() {
 }
 
 bool FixedRecordCardSorter::addRecordAndWriteRunWhenFull(const void* record) {
+  // A full run that is still in memory could not be written: there is no room for the record.
+  if (recordsInRun == RECORDS_PER_RUN) return false;
   memcpy(run.get() + recordsInRun * recordSize, record, recordSize);
   recordsInRun++;
   totalRecords++;
@@ -28,28 +31,31 @@ bool FixedRecordCardSorter::addRecordAndWriteRunWhenFull(const void* record) {
   return sortRunInMemoryAndAppendItToRunFile();
 }
 
-// An insertion sort that moves whole records: at most RECORDS_PER_RUN of them, and no memory
-// beyond the one record held aside.
+// An insertion sort that finds each record's place by halving and makes room for it in one move:
+// at most RECORDS_PER_RUN records, and no memory beyond the one record held aside. A record goes
+// after the ones it sorts equal to, which keeps those in the order they were added.
 void FixedRecordCardSorter::sortRunInMemory() {
   uint8_t* const records = run.get();
   uint8_t* const held = records + RECORDS_PER_RUN * recordSize;
   for (size_t i = 1; i < recordsInRun; i++) {
     memcpy(held, records + i * recordSize, recordSize);
-    size_t place = i;
-    while (place > 0 && isBefore(held, records + (place - 1) * recordSize)) {
-      memcpy(records + place * recordSize, records + (place - 1) * recordSize, recordSize);
-      place--;
+    size_t low = 0;
+    size_t high = i;
+    while (low < high) {
+      const size_t middle = low + (high - low) / 2;
+      if (isBefore(held, records + middle * recordSize)) {
+        high = middle;
+      } else {
+        low = middle + 1;
+      }
     }
-    memcpy(records + place * recordSize, held, recordSize);
+    memmove(records + (low + 1) * recordSize, records + low * recordSize, (i - low) * recordSize);
+    memcpy(records + low * recordSize, held, recordSize);
   }
 }
 
 bool FixedRecordCardSorter::sortRunInMemoryAndAppendItToRunFile() {
   sortRunInMemory();
-  if (runsWritten >= MAX_RUNS) {
-    LOG_ERR("SORT", "More records than %u runs hold", static_cast<unsigned>(MAX_RUNS));
-    return false;
-  }
   if (!runFile.isOpen() && !Storage.openFileForWrite("SORT", runFilePath, runFile)) return false;
   const size_t runBytes = recordsInRun * recordSize;
   if (runFile.write(run.get(), runBytes) != runBytes) {
@@ -70,65 +76,102 @@ bool FixedRecordCardSorter::writeSortedRecordsAndRemoveRunFile(HalFile& output) 
   }
   bool merged = (recordsInRun == 0 || sortRunInMemoryAndAppendItToRunFile()) && runFile.sync();
   if (runFile.isOpen()) runFile.close();
-  if (merged) {
-    merged = Storage.openFileForRead("SORT", runFilePath, runFile) && mergeRunsInto(output);
-    if (runFile.isOpen()) runFile.close();
-  }
+  merged = merged && mergeRunsIntoLongerRunsUntilFewAndMergeThoseInto(output);
   Storage.remove(runFilePath.c_str());
+  Storage.remove(mergedRunFilePath.c_str());
   return merged;
 }
 
-// Each run is read one record at a time through its own cursor; the earliest record among the
-// cursors is written next. The run buffer, no longer needed for collecting, gathers the output.
-bool FixedRecordCardSorter::mergeRunsInto(HalFile& output) {
-  struct Cursor {
-    uint32_t nextRecord;  // index in the run file of the record after the one held
-    uint32_t endRecord;
-    bool holdsRecord;
-  };
-  Cursor cursors[MAX_RUNS];
-  auto held = makeUniqueNoThrow<uint8_t[]>(runsWritten * recordSize);
-  if (!held) {
-    LOG_ERR("SORT", "No memory to merge %u runs", static_cast<unsigned>(runsWritten));
-    return false;
+// The runs go back and forth between the two run files, MERGE_FAN_IN times as long and as many
+// times fewer each time, until one merge takes them all: that one writes the output.
+bool FixedRecordCardSorter::mergeRunsIntoLongerRunsUntilFewAndMergeThoseInto(HalFile& output) {
+  const std::string* runsPath = &runFilePath;
+  const std::string* longerRunsPath = &mergedRunFilePath;
+  uint32_t recordsPerRun = RECORDS_PER_RUN;
+  uint32_t runCount = runsWritten;
+  HalFile runs;
+  while (runCount > MERGE_FAN_IN) {
+    HalFile longerRuns;
+    Storage.remove(longerRunsPath->c_str());
+    bool merged = Storage.openFileForRead("SORT", *runsPath, runs) &&
+                  Storage.openFileForWrite("SORT", *longerRunsPath, longerRuns);
+    for (uint32_t firstRun = 0; merged && firstRun < runCount; firstRun += MERGE_FAN_IN) {
+      merged = mergeRunsInto(runs, recordsPerRun, firstRun, std::min<uint32_t>(MERGE_FAN_IN, runCount - firstRun),
+                             longerRuns);
+    }
+    merged = merged && longerRuns.sync();
+    if (runs.isOpen()) runs.close();
+    if (longerRuns.isOpen()) longerRuns.close();
+    if (!merged) return false;
+    std::swap(runsPath, longerRunsPath);
+    recordsPerRun *= MERGE_FAN_IN;
+    runCount = (runCount + MERGE_FAN_IN - 1) / MERGE_FAN_IN;
   }
-  const auto readNextRecordOf = [&](const uint32_t runIndex) {
+  const bool merged =
+      Storage.openFileForRead("SORT", *runsPath, runs) && mergeRunsInto(runs, recordsPerRun, 0, runCount, output);
+  if (runs.isOpen()) runs.close();
+  return merged;
+}
+
+// Merges the `runCount` runs of `input` from `firstRun` on, each `recordsPerRun` records long but
+// the last of the file, and appends the result to `output`. Each run is read a block of records at
+// a time into its share of the buffer; the earliest record among the runs, the one of the earlier
+// run when they sort equal, is written next. The last share of the buffer gathers the output.
+bool FixedRecordCardSorter::mergeRunsInto(HalFile& input, const uint32_t recordsPerRun, const uint32_t firstRun,
+                                          const uint32_t runCount, HalFile& output) {
+  struct Cursor {
+    uint32_t nextRecord;  // index in the file of the first record not read into the block yet
+    uint32_t endRecord;
+    size_t recordsInBlock;
+    size_t placeInBlock;
+  };
+  Cursor cursors[MERGE_FAN_IN];
+  const size_t blockBytes = RECORDS_PER_BLOCK * recordSize;
+  const auto readNextBlockOf = [&](const uint32_t runIndex) {
     Cursor& cursor = cursors[runIndex];
-    cursor.holdsRecord = false;
-    if (cursor.nextRecord >= cursor.endRecord) return true;
-    if (!runFile.seekSet(static_cast<size_t>(cursor.nextRecord) * recordSize) ||
-        runFile.read(held.get() + runIndex * recordSize, recordSize) != static_cast<int>(recordSize)) {
-      LOG_ERR("SORT", "Cannot read record %u of %s", static_cast<unsigned>(cursor.nextRecord), runFilePath.c_str());
+    cursor.placeInBlock = 0;
+    cursor.recordsInBlock = std::min<uint32_t>(RECORDS_PER_BLOCK, cursor.endRecord - cursor.nextRecord);
+    if (cursor.recordsInBlock == 0) return true;
+    const size_t bytes = cursor.recordsInBlock * recordSize;
+    if (!input.seekSet(static_cast<size_t>(cursor.nextRecord) * recordSize) ||
+        input.read(run.get() + runIndex * blockBytes, bytes) != static_cast<int>(bytes)) {
+      LOG_ERR("SORT", "Cannot read the records from %u on", static_cast<unsigned>(cursor.nextRecord));
       return false;
     }
-    cursor.nextRecord++;
-    cursor.holdsRecord = true;
+    cursor.nextRecord += static_cast<uint32_t>(cursor.recordsInBlock);
     return true;
   };
-  for (uint32_t runIndex = 0; runIndex < runsWritten; runIndex++) {
-    cursors[runIndex].nextRecord = runIndex * RECORDS_PER_RUN;
-    cursors[runIndex].endRecord = std::min<uint32_t>((runIndex + 1) * RECORDS_PER_RUN, totalRecords);
-    if (!readNextRecordOf(runIndex)) return false;
+  for (uint32_t runIndex = 0; runIndex < runCount; runIndex++) {
+    const uint64_t runStart = static_cast<uint64_t>(firstRun + runIndex) * recordsPerRun;
+    cursors[runIndex].nextRecord = static_cast<uint32_t>(std::min<uint64_t>(runStart, totalRecords));
+    cursors[runIndex].endRecord = static_cast<uint32_t>(std::min<uint64_t>(runStart + recordsPerRun, totalRecords));
+    if (!readNextBlockOf(runIndex)) return false;
   }
-  uint8_t* const gathered = run.get();
+  uint8_t* const gathered = run.get() + MERGE_FAN_IN * blockBytes;
   size_t gatheredRecords = 0;
-  for (uint32_t written = 0; written < totalRecords; written++) {
+  while (true) {
     int earliest = -1;
-    for (uint32_t runIndex = 0; runIndex < runsWritten; runIndex++) {
-      if (!cursors[runIndex].holdsRecord) continue;
-      if (earliest < 0 || isBefore(held.get() + runIndex * recordSize, held.get() + earliest * recordSize)) {
+    const uint8_t* earliestRecord = nullptr;
+    for (uint32_t runIndex = 0; runIndex < runCount; runIndex++) {
+      const Cursor& cursor = cursors[runIndex];
+      if (cursor.placeInBlock == cursor.recordsInBlock) continue;  // the run is used up
+      const uint8_t* const record = run.get() + runIndex * blockBytes + cursor.placeInBlock * recordSize;
+      if (earliest < 0 || isBefore(record, earliestRecord)) {
         earliest = static_cast<int>(runIndex);
+        earliestRecord = record;
       }
     }
-    // Every record is in exactly one run, so some cursor holds one until all are written.
-    memcpy(gathered + gatheredRecords * recordSize, held.get() + earliest * recordSize, recordSize);
+    if (earliest < 0) break;
+    memcpy(gathered + gatheredRecords * recordSize, earliestRecord, recordSize);
     gatheredRecords++;
-    if (!readNextRecordOf(static_cast<uint32_t>(earliest))) return false;
-    if (gatheredRecords == RECORDS_PER_RUN || written + 1 == totalRecords) {
-      const size_t bytes = gatheredRecords * recordSize;
-      if (output.write(gathered, bytes) != bytes) return false;
+    Cursor& cursor = cursors[earliest];
+    cursor.placeInBlock++;
+    if (cursor.placeInBlock == cursor.recordsInBlock && !readNextBlockOf(static_cast<uint32_t>(earliest))) return false;
+    if (gatheredRecords == RECORDS_PER_BLOCK) {
+      if (output.write(gathered, blockBytes) != blockBytes) return false;
       gatheredRecords = 0;
     }
   }
-  return true;
+  const size_t bytes = gatheredRecords * recordSize;
+  return output.write(gathered, bytes) == bytes;
 }

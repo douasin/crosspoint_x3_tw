@@ -24,6 +24,51 @@ class Epub;
 
 #define MAX_WORD_SIZE 200
 
+// The ids recorded while a chapter is laid out, each with the page it landed on. Entries wait in
+// a fixed buffer and move to a file at `path` when it fills, so RAM use is the same for any
+// number of ids. The file is created when the buffer first fills and removed on destruction.
+class ChapterAnchorLog {
+ public:
+  std::string path;
+
+  ~ChapterAnchorLog();
+  void append(const std::string& id, uint16_t page);
+  // True once an entry could not be written or read back; the log is then incomplete.
+  bool hasIoFailed() const { return ioFailed; }
+  // Reads the entries back in the order recorded: startReading(), then readNext() until it
+  // returns false (the end, or a failure that hasIoFailed() reports). Nothing may be appended
+  // between the two.
+  void startReading();
+  bool readNext(std::string& id, uint16_t& page);
+
+ private:
+  static constexpr size_t BUFFER_SIZE = 512;
+  HalFile file;
+  uint8_t buffer[BUFFER_SIZE];
+  uint16_t bufferedBytes = 0;
+  uint32_t storedBytes = 0;  // bytes in the file
+  uint16_t count = 0;
+  uint32_t readOffset = 0;
+  uint16_t unreadCount = 0;
+  bool ioFailed = false;
+
+  void writeToFile(const void* bytes, size_t byteCount);
+  void moveBufferToFile();
+  bool readBytes(void* bytes, size_t byteCount);
+};
+
+// Which ids are TOC chapter boundaries of the chapter being laid out: the TOC entries
+// [firstTocIndex, endTocIndex) and a fixed bit table that rules out most other ids without
+// reading the entries.
+struct TocAnchorFilter {
+  int firstTocIndex = 0;
+  int endTocIndex = 0;
+  uint8_t bits[64] = {};
+
+  void add(const char* anchor);
+  bool canBeTocAnchor(const char* id) const;
+};
+
 class ChapterHtmlSlimParser {
   std::shared_ptr<Epub> epub;
   const std::string& filepath;
@@ -203,13 +248,12 @@ class ChapterHtmlSlimParser {
   };
   std::vector<ListContext> listStack;
 
-  // Anchor-to-page mapping: tracks which page each HTML id attribute lands on. A deque grows in
-  // small chunks, so a long chapter never needs one large free block (a vector doubling past 512
-  // anchors needs ~28 KB contiguous, and a failed allocation aborts).
+  // Anchor-to-page mapping: tracks which page each HTML id attribute lands on.
   int completedPageCount = 0;
-  std::deque<std::pair<std::string, uint16_t>> anchorData;
-  std::string pendingAnchorId;          // deferred until after previous text block is flushed
-  std::vector<std::string> tocAnchors;  // the list of anchors that are TOC chapter boundaries
+  ChapterAnchorLog anchorLog;
+  std::string pendingAnchorId;      // deferred until after previous text block is flushed
+  TocAnchorFilter tocAnchorFilter;  // the anchors that are TOC chapter boundaries
+  bool isTocAnchor(const char* id) const;
   uint16_t xpathParagraphIndex = 0;
   uint16_t xpathListItemIndex = 0;
   // Canonical reading-position counter: zero-based Unicode codepoints in visible
@@ -303,7 +347,7 @@ class ChapterHtmlSlimParser {
       const bool focusReadingEnabled,
       const std::function<void(std::unique_ptr<Page>, uint16_t, uint16_t, uint32_t)>& completePageFn,
       const bool embeddedStyle, const std::string& contentBase, const std::string& imageBasePath,
-      const uint8_t imageRendering = 0, std::vector<std::string> tocAnchors = {},
+      const uint8_t imageRendering = 0, const TocAnchorFilter& tocAnchorFilter = {},
       const std::function<void()>& popupFn = nullptr, const CssParser* cssParser = nullptr)
 
       : epub(epub),
@@ -324,7 +368,7 @@ class ChapterHtmlSlimParser {
         imageRendering(imageRendering),
         contentBase(contentBase),
         imageBasePath(imageBasePath),
-        tocAnchors(std::move(tocAnchors)) {}
+        tocAnchorFilter(tocAnchorFilter) {}
 
   ~ChapterHtmlSlimParser();
   void setTextSpacing(const int8_t character, const uint8_t wordPercent) {
@@ -351,7 +395,8 @@ class ChapterHtmlSlimParser {
   void requestStop();
 
   void addLineToPage(std::unique_ptr<TextBlock> line, uint32_t visibleOffset);
-  const std::deque<std::pair<std::string, uint16_t>>& getAnchors() const { return anchorData; }
+  void setAnchorLogPath(const std::string& path) { anchorLog.path = path; }
+  ChapterAnchorLog& getAnchors() { return anchorLog; }
 
   // Byte progress of the in-flight parse, used to estimate a still-building section's total page
   // count (a giant single-spine book never fully lays out, so its real count is unknown). Valid

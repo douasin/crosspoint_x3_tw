@@ -3,11 +3,13 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
 #include "activities/Activity.h"
 #include "components/OptionPopup.h"
+#include "util/WallpaperImageList.h"
 
 // The custom sleep images on the SD card, one at a time: a reduced picture in
 // the upper part of the screen with arrows to the neighbouring images, and a
@@ -25,15 +27,9 @@ class WallpaperImagesActivity final : public Activity {
   void render(RenderLock&&) override;
 
  private:
-  enum class Place : uint8_t { Rotation, RotationHidden, Slot, Off };
+  using Place = WallpaperImageList::Place;
+  using Entry = WallpaperImageList::Image;
   enum class Action : uint8_t { MoveTo, Fix, Unfix, Delete };
-
-  struct Entry {
-    std::string name;
-    Place place;
-    // Which time slot, when place is Slot.
-    int slotIndex = 0;
-  };
 
   void loadEntries();
   void appendImagesIn(const char* dirPath, Place place, int slotIndex = 0);
@@ -46,6 +42,7 @@ class WallpaperImagesActivity final : public Activity {
   void setFixedImagePathAndReload(const std::string& imagePath);
   void confirmAndDeleteEntry(const Entry& entry);
   void showEntryNamed(const std::string& name);
+  void setShownIndexAndReadShownEntry(int index);
   // What one frame shows, taken once when the frame starts: the keys keep moving the members while it is painted.
   struct Shown {
     Entry entry;
@@ -77,11 +74,19 @@ class WallpaperImagesActivity final : public Activity {
   bool drawStoredPreview(const std::string& imagePath, const PreviewHeader& wanted) const;
   void keepPreviewOfFrame(const std::string& imagePath, const PreviewHeader& header);
   void storeKeptPreview();
-  void removePreviewsWithoutImage() const;
+  void removePreviewsWithoutImage();
   bool hasMovedOnFrom(const Shown& shown) const;
   void displayFrameInTrueGreysOrGiveUpWhenKeysMovedOn(const Shown& shown);
 
-  std::vector<Entry> entries_;
+  // Every image, on the card; read only by the main loop.
+  WallpaperImageList images_;
+  int entryCount_ = 0;
+  // Set when the list could not be built; it is then empty.
+  bool listFailed_ = false;
+  // The image at shownIndex_. The main loop changes the two together and a frame takes them together,
+  // both while holding shownEntryMutex_.
+  Entry shownEntry_;
+  std::mutex shownEntryMutex_;
   // Path of the image chosen to be shown on every sleep; empty when none is.
   std::string fixedPath_;
   int shownIndex_ = 0;

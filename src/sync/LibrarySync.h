@@ -117,8 +117,9 @@ class Session {
 // True when there is enough free memory for an encrypted connection.
 bool hasMemoryForConnection();
 
-// File names of the sleep images fetched from the server, in the server's order.
-std::vector<std::string> fetchedWallpaperNames();
+// Where the server's order has a sleep image fetched from it, 0 for the first; -1 for an image that
+// was not fetched from the server.
+int fetchedWallpaperRankOf(const std::string& name);
 
 // Drops a sleep image from the record of fetched ones, so that a sync does not bring it back as one
 // that went missing. It is fetched again only when the server's set of images changes.

@@ -113,6 +113,83 @@ constexpr uint32_t HEADER_SIZE = sizeof(uint8_t) + sizeof(int) + sizeof(float) +
                                  sizeof(uint8_t) + sizeof(uint8_t) + sizeof(bool);
 }  // namespace
 
+Section::BuildPageTable::~BuildPageTable() {
+  if (!file) return;
+  // Explicit close() required before remove.
+  file.close();
+  Storage.remove(path.c_str());
+}
+
+void Section::BuildPageTable::append(const PageLutEntry& entry) {
+  if (count - storedCount == RECENT_CAPACITY) {
+    // `recent` is full: its entries go to the end of the file and it starts over.
+    if (!file && !Storage.openFileForWrite("SCT", path, file)) {
+      ioFailed = true;
+    }
+    if (!ioFailed && (!file.seek(static_cast<size_t>(storedCount) * sizeof(PageLutEntry)) ||
+                      file.write(recent, sizeof(recent)) != sizeof(recent))) {
+      ioFailed = true;
+    }
+    storedCount = count;
+  }
+  recent[count - storedCount] = entry;
+  count++;
+}
+
+bool Section::BuildPageTable::readEntries(const uint16_t first, const uint16_t entryCount, PageLutEntry* entries) {
+  const uint16_t countFromFile =
+      first < storedCount ? std::min<uint16_t>(entryCount, static_cast<uint16_t>(storedCount - first)) : 0;
+  if (countFromFile > 0) {
+    const size_t byteCount = countFromFile * sizeof(PageLutEntry);
+    if (ioFailed || !file.seek(static_cast<size_t>(first) * sizeof(PageLutEntry)) ||
+        file.read(entries, byteCount) != static_cast<int>(byteCount)) {
+      return false;
+    }
+  }
+  for (uint16_t i = countFromFile; i < entryCount; i++) {
+    entries[i] = recent[first + i - storedCount];
+  }
+  return true;
+}
+
+std::optional<uint16_t> Section::BuildPageTable::findPageForVisibleTextOffset(const uint32_t offset,
+                                                                              const bool preferFirstAtOffset) {
+  // Page starts never decrease, so the first page whose start passes a bound is found by halving.
+  // False when an entry cannot be read.
+  const auto findFirstPageWhere = [this](auto&& isStartPastBound, uint16_t& page) {
+    uint16_t low = 0;
+    uint16_t high = count;
+    while (low < high) {
+      const uint16_t middle = static_cast<uint16_t>(low + (high - low) / 2);
+      PageLutEntry entry;
+      if (!readEntry(middle, entry)) return false;
+      if (isStartPastBound(entry.visibleTextOffset)) {
+        high = middle;
+      } else {
+        low = static_cast<uint16_t>(middle + 1);
+      }
+    }
+    page = low;
+    return true;
+  };
+
+  uint16_t page;
+  if (preferFirstAtOffset) {
+    if (!findFirstPageWhere([offset](const uint32_t pageStart) { return pageStart >= offset; }, page)) {
+      return std::nullopt;
+    }
+    if (page < count) {
+      PageLutEntry entry;
+      if (!readEntry(page, entry)) return std::nullopt;
+      if (entry.visibleTextOffset == offset) return page;
+    }
+  }
+  if (!findFirstPageWhere([offset](const uint32_t pageStart) { return pageStart > offset; }, page)) {
+    return std::nullopt;
+  }
+  return page == 0 ? page : static_cast<uint16_t>(page - 1);
+}
+
 // Out-of-line so the unique_ptr<ChapterHtmlSlimParser> in BuildContext can be
 // constructed/destroyed where the parser's full definition is visible.
 Section::Section(const std::shared_ptr<Epub>& epub, const int spineIndex, GfxRenderer& renderer)
@@ -315,39 +392,24 @@ bool Section::createSectionFile(const ReaderRenderSpec& spec, const std::functio
   return buildComplete_;
 }
 
-bool Section::startBuild(const ReaderRenderSpec& spec, const std::function<void()>& popupFn) {
-  if (build_) {
-    LOG_ERR("SCT", "startBuild called while a build is already active");
-    return false;
-  }
-  // Reclaim rebuildable font caches before CSS and layout allocations.
-  if (auto* fontCache = renderer.getFontCacheManager()) {
-    fontCache->releaseSdFontCaches();
-  }
-  buildComplete_ = false;
-  builtPageCount_ = 0;
-  // Pages from a loaded partial stay readable (from filePath) while this build writes
-  // to the tmp .bin, so availability never drops below the partial's watermark.
-  pageCount = partial_ ? partialPageCount_ : 0;
+bool Section::unzipHtmlToCacheUnlessCached() {
+  bool reusedHtml = false;
+  bool htmlCached = false;
+  if (!unzipHtmlUnlessCached(reusedHtml, htmlCached)) return false;
+  if (htmlCached) return true;
+  // The unzipped file could not take its place in the cache: nothing would find it there.
+  const auto tmpHtmlPath = epub->getCachePath() + "/html/.tmp_" + std::to_string(spineIndex) + ".html";
+  Storage.remove(tmpHtmlPath.c_str());
+  return false;
+}
 
-  // Remove a stale tmp .bin from a crash-interrupted build; this build recreates it.
-  {
-    const std::string staleTmp = binTmpPath();
-    if (Storage.exists(staleTmp.c_str())) {
-      Storage.remove(staleTmp.c_str());
-    }
-  }
-
+// `reusedHtml` says the cache already held the HTML; `htmlCached` that the cache holds it now. With
+// neither, the HTML is in the temp file. False when the HTML could not be unzipped.
+bool Section::unzipHtmlUnlessCached(bool& reusedHtml, bool& htmlCached) {
   const auto localPath = epub->getSpineItem(spineIndex).href;
   const auto htmlDir = epub->getCachePath() + "/html";
   const auto htmlPath = htmlDir + "/" + std::to_string(spineIndex) + ".html";
   const auto tmpHtmlPath = htmlDir + "/.tmp_" + std::to_string(spineIndex) + ".html";
-
-  // Create cache directory if it doesn't exist
-  {
-    const auto sectionsDir = epub->getCachePath() + "/sections";
-    Storage.mkdir(sectionsDir.c_str());
-  }
 
   // Reuse the previously unzipped HTML if we already have it. The unzipped HTML is keyed only on the
   // book (it lives in the per-book cache dir), not on render settings, so it survives the invalidation
@@ -355,8 +417,8 @@ bool Section::startBuild(const ReaderRenderSpec& spec, const std::function<void(
   // inflation entirely. It's promoted by an atomic rename as soon as the inflate succeeds (below), so
   // even a window-only giant spine -- whose .bin never finalizes -- still caches its HTML, letting a
   // reopen skip the multi-second inflate. If htmlPath exists it is known-complete.
-  const bool reusedHtml = Storage.exists(htmlPath.c_str());
-  bool htmlCached = reusedHtml;
+  reusedHtml = Storage.exists(htmlPath.c_str());
+  htmlCached = reusedHtml;
   if (reusedHtml) {
     LOG_DBG("SCT", "Reusing cached HTML %s", htmlPath.c_str());
   } else {
@@ -411,6 +473,54 @@ bool Section::startBuild(const ReaderRenderSpec& spec, const std::function<void(
       LOG_DBG("SCT", "Failed to promote HTML cache; parsing from temp");
     }
   }
+  return true;
+}
+
+bool Section::startBuild(const ReaderRenderSpec& spec, const std::function<void()>& popupFn) {
+  if (build_) {
+    LOG_ERR("SCT", "startBuild called while a build is already active");
+    return false;
+  }
+  // Reclaim rebuildable font caches before CSS and layout allocations.
+  if (auto* fontCache = renderer.getFontCacheManager()) {
+    fontCache->releaseSdFontCaches();
+  }
+  buildComplete_ = false;
+  builtPageCount_ = 0;
+  // Pages from a loaded partial stay readable (from filePath) while this build writes
+  // to the tmp .bin, so availability never drops below the partial's watermark.
+  pageCount = partial_ ? partialPageCount_ : 0;
+
+  // Remove a stale tmp .bin from a crash-interrupted build; this build recreates it.
+  {
+    const std::string staleTmp = binTmpPath();
+    if (Storage.exists(staleTmp.c_str())) {
+      Storage.remove(staleTmp.c_str());
+    }
+    const std::string stalePageTable = buildPageTablePath();
+    if (Storage.exists(stalePageTable.c_str())) {
+      Storage.remove(stalePageTable.c_str());
+    }
+    const std::string staleAnchorLog = buildAnchorLogPath();
+    if (Storage.exists(staleAnchorLog.c_str())) {
+      Storage.remove(staleAnchorLog.c_str());
+    }
+  }
+
+  const auto localPath = epub->getSpineItem(spineIndex).href;
+  const auto htmlDir = epub->getCachePath() + "/html";
+  const auto htmlPath = htmlDir + "/" + std::to_string(spineIndex) + ".html";
+  const auto tmpHtmlPath = htmlDir + "/.tmp_" + std::to_string(spineIndex) + ".html";
+
+  // Create cache directory if it doesn't exist
+  {
+    const auto sectionsDir = epub->getCachePath() + "/sections";
+    Storage.mkdir(sectionsDir.c_str());
+  }
+
+  bool reusedHtml = false;
+  bool htmlCached = false;
+  if (!unzipHtmlUnlessCached(reusedHtml, htmlCached)) return false;
 
   if (!Storage.openFileForWrite("SCT", binTmpPath(), file)) {
     if (!reusedHtml) Storage.remove(tmpHtmlPath.c_str());
@@ -433,6 +543,7 @@ bool Section::startBuild(const ReaderRenderSpec& spec, const std::function<void(
   ctx->htmlPath = htmlPath;
   ctx->tmpHtmlPath = tmpHtmlPath;
   ctx->parsePath = htmlCached ? htmlPath : tmpHtmlPath;
+  ctx->pages.path = buildPageTablePath();
 
   // Derive the content base directory and image cache path prefix for the parser
   const size_t lastSlash = localPath.find_last_of('/');
@@ -458,21 +569,24 @@ bool Section::startBuild(const ReaderRenderSpec& spec, const std::function<void(
   }
 
   // Collect TOC anchors for this spine so the parser can insert page breaks at chapter boundaries
-  std::vector<std::string> tocAnchors;
+  TocAnchorFilter tocAnchors;
   const int startTocIndex = epub->getTocIndexForSpineIndex(spineIndex);
   if (startTocIndex >= 0) {
+    tocAnchors.firstTocIndex = startTocIndex;
+    tocAnchors.endTocIndex = startTocIndex;
     for (int i = startTocIndex; i < epub->getTocItemsCount(); i++) {
       auto entry = epub->getTocItem(i);
       if (entry.spineIndex != spineIndex) break;
+      tocAnchors.endTocIndex = i + 1;
       if (!entry.anchor.empty()) {
-        tocAnchors.push_back(std::move(entry.anchor));
+        tocAnchors.add(entry.anchor.c_str());
       }
     }
   }
 
   // The parser stores the path/contentBase/imageBasePath by reference, so they must
   // live in the BuildContext (which outlives the parser). The page-complete callback
-  // captures the BuildContext pointer to append to its in-RAM LUT; build_ owns the
+  // captures the BuildContext pointer to append to its page table; build_ owns the
   // context for the parser's whole lifetime.
   BuildContext* ctxPtr = ctx.get();
   ctx->parser = makeUniqueNoThrow<ChapterHtmlSlimParser>(
@@ -481,10 +595,10 @@ bool Section::startBuild(const ReaderRenderSpec& spec, const std::function<void(
       spec.focusReadingEnabled,
       [this, ctxPtr](std::unique_ptr<Page> page, const uint16_t paragraphIndex, const uint16_t listItemIndex,
                      const uint32_t visibleTextOffset) {
-        ctxPtr->lut.push_back(
+        ctxPtr->pages.append(
             {this->onPageComplete(std::move(page)), paragraphIndex, listItemIndex, visibleTextOffset});
       },
-      spec.embeddedStyle, ctxPtr->contentBase, ctxPtr->imageBasePath, spec.imageRendering, std::move(tocAnchors),
+      spec.embeddedStyle, ctxPtr->contentBase, ctxPtr->imageBasePath, spec.imageRendering, tocAnchors,
       popupFn, ctxPtr->cssParser);
   if (!ctx->parser) {
     LOG_ERR("SCT", "OOM: ChapterHtmlSlimParser");
@@ -495,6 +609,7 @@ bool Section::startBuild(const ReaderRenderSpec& spec, const std::function<void(
     return false;
   }
 
+  ctx->parser->setAnchorLogPath(buildAnchorLogPath());
   ctx->parser->setTextSpacing(spec.characterSpacing, spec.wordSpacingPercent);
   ctx->parser->setPageDrawnQuarterTurned(spec.pageDrawnQuarterTurned);
   ctx->parser->setParagraphIndentSpaces(spec.paragraphIndentSpaces);
@@ -527,6 +642,11 @@ bool Section::buildSomeMore(const int maxPages, bool (*yieldNow)()) {
       abandonBuild();
       return false;
     }
+    if (build_->pages.ioFailed || build_->parser->getAnchors().hasIoFailed()) {
+      LOG_ERR("SCT", "Page table or anchor log failed during incremental build");
+      abandonBuild();
+      return false;
+    }
     if (status == ChapterHtmlSlimParser::ParseStatus::Done) {
       return finalizeBuild();
     }
@@ -546,7 +666,11 @@ bool Section::hasHtmlCache() const {
 
 std::optional<uint16_t> Section::findAnchorDuringBuild(const std::string& anchor) const {
   if (!build_ || !build_->parser) return std::nullopt;
-  for (const auto& [key, page] : build_->parser->getAnchors()) {
+  ChapterAnchorLog& anchors = build_->parser->getAnchors();
+  std::string key;
+  uint16_t page;
+  anchors.startReading();
+  while (anchors.readNext(key, page)) {
     if (key == anchor) return page;
   }
   return std::nullopt;
@@ -600,8 +724,11 @@ int Section::getTocIndexForPage(const int page) const {
   };
   const auto resolveBatch = [&]() {
     if (build_ && build_->parser) {
-      for (const auto& [anchor, anchorPage] : build_->parser->getAnchors()) {
-        considerAnchor(anchor, anchorPage, false);
+      ChapterAnchorLog& anchors = build_->parser->getAnchors();
+      uint16_t anchorPage;
+      anchors.startReading();
+      while (anchors.readNext(cachedAnchor, anchorPage)) {
+        considerAnchor(cachedAnchor, anchorPage, false);
       }
     }
     if (anchorReader && anchorReader->seek(anchorStart)) {
@@ -690,44 +817,78 @@ bool Section::commitBuildFile(const uint8_t version, const uint32_t bytesConsume
     return false;
   };
 
-  const uint32_t lutOffset = file.position();
-  for (const auto& entry : build_->lut) {
-    if (entry.fileOffset == 0) {
-      LOG_ERR("SCT", "Failed to write LUT due to invalid page positions");
-      return failCommit();
+  // Hands every page-table entry to `visit` in page order, a block at a time. False when
+  // the table cannot be read or `visit` returns false.
+  BuildPageTable& pages = build_->pages;
+  PageLutEntry entries[BuildPageTable::RECENT_CAPACITY];
+  const auto visitEveryEntry = [&pages, &entries](auto&& visit) {
+    for (uint16_t first = 0; first < pages.count; first += BuildPageTable::RECENT_CAPACITY) {
+      const uint16_t entryCount =
+          std::min<uint16_t>(BuildPageTable::RECENT_CAPACITY, static_cast<uint16_t>(pages.count - first));
+      if (!pages.readEntries(first, entryCount, entries)) return false;
+      for (uint16_t i = 0; i < entryCount; i++) {
+        if (!visit(entries[i])) return false;
+      }
     }
-    serialization::writePod(file, entry.fileOffset);
+    return true;
+  };
+
+  const uint32_t lutOffset = file.position();
+  if (pages.ioFailed || !visitEveryEntry([this](const PageLutEntry& entry) {
+        if (entry.fileOffset == 0) return false;
+        serialization::writePod(file, entry.fileOffset);
+        return true;
+      })) {
+    LOG_ERR("SCT", "Failed to write LUT due to invalid page positions or an unreadable page table");
+    return failCommit();
   }
 
   // Write anchor-to-page map for fragment navigation (e.g. footnote targets). For a
   // partial, skip anchors that landed on the incomplete trailing page the suspend drops.
   const uint32_t anchorMapOffset = file.position();
-  const auto& anchors = build_->parser->getAnchors();
+  ChapterAnchorLog& anchors = build_->parser->getAnchors();
+  std::string anchor;
+  uint16_t page;
   uint16_t anchorCount = 0;
-  for (const auto& [anchor, page] : anchors) {
+  anchors.startReading();
+  while (anchors.readNext(anchor, page)) {
     if (!asPartial || page < builtPageCount_) anchorCount++;
   }
   serialization::writePod(file, anchorCount);
-  for (const auto& [anchor, page] : anchors) {
+  anchors.startReading();
+  while (anchors.readNext(anchor, page)) {
     if (asPartial && page >= builtPageCount_) continue;
     serialization::writeString(file, anchor);
     serialization::writePod(file, page);
   }
+  if (anchors.hasIoFailed()) {
+    LOG_ERR("SCT", "Failed to write anchor map: unreadable anchor log");
+    return failCommit();
+  }
 
   const uint32_t paragraphLutOffset = file.position();
-  serialization::writePod(file, static_cast<uint16_t>(build_->lut.size()));
-  for (const auto& entry : build_->lut) {
-    serialization::writePod(file, entry.paragraphIndex);
+  serialization::writePod(file, pages.count);
+  if (!visitEveryEntry([this](const PageLutEntry& entry) {
+        serialization::writePod(file, entry.paragraphIndex);
+        return true;
+      })) {
+    return failCommit();
   }
 
   const uint32_t liLutFileOffset = static_cast<uint32_t>(file.position());
-  for (const auto& entry : build_->lut) {
-    serialization::writePod(file, entry.listItemIndex);
+  if (!visitEveryEntry([this](const PageLutEntry& entry) {
+        serialization::writePod(file, entry.listItemIndex);
+        return true;
+      })) {
+    return failCommit();
   }
 
   const uint32_t visibleLutFileOffset = static_cast<uint32_t>(file.position());
-  for (const auto& entry : build_->lut) {
-    serialization::writePod(file, entry.visibleTextOffset);
+  if (!visitEveryEntry([this](const PageLutEntry& entry) {
+        serialization::writePod(file, entry.visibleTextOffset);
+        return true;
+      })) {
+    return failCommit();
   }
 
   if (asPartial) {
@@ -870,10 +1031,14 @@ void Section::abandonBuild() {
 }
 
 std::unique_ptr<Page> Section::loadPageDuringBuild(const int page) {
-  if (!build_ || page < 0 || page >= static_cast<int>(build_->lut.size()) || !file) {
+  if (!build_ || page < 0 || page >= static_cast<int>(build_->pages.count) || !file) {
     return nullptr;
   }
-  const uint32_t pos = build_->lut[page].fileOffset;
+  PageLutEntry entry;
+  if (!build_->pages.readEntry(static_cast<uint16_t>(page), entry)) {
+    return nullptr;
+  }
+  const uint32_t pos = entry.fileOffset;
   if (pos == 0) {
     return nullptr;
   }
@@ -884,7 +1049,7 @@ std::unique_ptr<Page> Section::loadPageDuringBuild(const int page) {
   auto p = Page::deserialize(file);
   file.seek(writePos);
   if (p) {
-    p->visibleTextOffset = build_->lut[page].visibleTextOffset;
+    p->visibleTextOffset = entry.visibleTextOffset;
   }
   return p;
 }
@@ -931,7 +1096,7 @@ std::unique_ptr<Page> Section::loadPage(const int page) {
   if (page < 0) {
     return nullptr;
   }
-  if (build_ && page < static_cast<int>(build_->lut.size())) {
+  if (build_ && page < static_cast<int>(build_->pages.count)) {
     return loadPageDuringBuild(page);
   }
   // Not (yet) in the active build: serve from the file on disk -- a finalized section,
@@ -1144,8 +1309,10 @@ std::optional<uint16_t> Section::getPageForListItemIndex(const uint16_t liIndex)
 }
 
 std::optional<uint32_t> Section::getVisibleTextOffsetForPage(const uint16_t page) const {
-  if (build_ && page < build_->lut.size()) {
-    return build_->lut[page].visibleTextOffset;
+  if (build_ && page < build_->pages.count) {
+    PageLutEntry entry;
+    if (!build_->pages.readEntry(page, entry)) return std::nullopt;
+    return entry.visibleTextOffset;
   }
 
   HalFile f;
@@ -1196,11 +1363,11 @@ std::optional<uint16_t> Section::getPageForVisibleTextOffset(const uint32_t offs
     return result;
   };
 
-  if (build_ && !build_->lut.empty()) {
+  if (build_ && build_->pages.count > 0) {
     // Resolve within the active build's known range. Later offsets may still be
     // covered by an on-disk partial that the resumed build has not reached yet.
-    if (offset <= build_->lut.back().visibleTextOffset) {
-      return findInEntries(build_->lut);
+    if (offset <= build_->pages.newest().visibleTextOffset) {
+      return build_->pages.findPageForVisibleTextOffset(offset, preferFirstAtOffset);
     }
   }
 

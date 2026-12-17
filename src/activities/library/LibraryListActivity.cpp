@@ -1,6 +1,7 @@
 #include "LibraryListActivity.h"
 
 #include <BoardConfig.h>
+#include <FixedRecordCardSorter.h>
 #include <FontCacheManager.h>
 #include <FreeInkUIIcon.h>
 #include <GfxRenderer.h>
@@ -76,6 +77,16 @@ const char* tabLabelFor(const int tab) {
   return tr(STR_LIBRARY_TAB_RECENT);
 }
 
+// Where the rows of the pinned books are kept while they are sorted.
+constexpr char PINNED_ROWS_SORTED_PATH[] = "/.crosspoint/library.pinned.sorted";
+constexpr char PINNED_ROWS_RUNS_PATH[] = "/.crosspoint/library.pinned.runs";
+// As many books as the index looks up in one reading.
+constexpr int PINNED_BOOKS_PER_PASS = static_cast<int>(library::LibraryIndexFile::MAX_IDENTITY_LOOKUPS);
+
+bool isRowBefore(const void* a, const void* b) {
+  return *static_cast<const uint16_t*>(a) < *static_cast<const uint16_t*>(b);
+}
+
 }  // namespace
 
 LibraryListActivity::LibraryListActivity(GfxRenderer& renderer, MappedInputManager& mappedInput)
@@ -99,7 +110,7 @@ void LibraryListActivity::onEnter() {
 
   // Recent is backed by the resident store. Prune before opening the index so
   // its persistence write never overlaps the long-lived index reader.
-  if (RECENT_BOOKS.pruneMissing()) RECENT_BOOKS.saveToFile();
+  RECENT_BOOKS.pruneMissing();
 
   // Rebuild when the index is missing, invalid, or was built with the other
   // metadata mode. Otherwise entering the screen stays instant.
@@ -185,58 +196,78 @@ bool LibraryListActivity::openedOnly() const {
 }
 
 // Store book behind a pinned entry; the ascending toggle reads the store backwards.
-const RecentBook* LibraryListActivity::storeBook(const int entry) const {
-  const auto& books = RECENT_BOOKS.getBooks();
-  const int count = std::min(static_cast<int>(books.size()), static_cast<int>(pinnedTotal));
-  if (entry < 0 || entry >= count) return nullptr;
-  return &books[static_cast<size_t>(isDescending(sortOrder) ? entry : count - 1 - entry)];
+bool LibraryListActivity::readStoreBook(const int entry, RecentBook& out) const {
+  if (entry < 0 || entry >= pinnedTotal) return false;
+  return RECENT_BOOKS.readBookAt(isDescending(sortOrder) ? entry : pinnedTotal - 1 - entry, out);
 }
 
 void LibraryListActivity::resolvePinned() {
-  const auto& books = RECENT_BOOKS.getBooks();
-  pinnedTotal = static_cast<uint8_t>(std::min<size_t>(books.size(), RecentBooksStore::MAX_RECENT_BOOKS));
-  for (int i = 0; i < pinnedTotal; i++) pinnedAscRows[i] = 0xFFFF;
-  if (pinnedTotal > 0 && index.isOpen()) {
-    library::BookIdentity identities[RecentBooksStore::MAX_RECENT_BOOKS];
-    for (int i = 0; i < pinnedTotal; i++) {
-      const std::string& path = books[static_cast<size_t>(i)].path;
-      identities[i].pathHash = library::clixPathHash(path.data(), path.size());
+  forgetKeptRows();
+  pinnedTotal = RECENT_BOOKS.getCount();
+  pinnedRowsAscending.clear();
+  if (pinnedTotal > 0 && index.isOpen() && !writePinnedRowsAscending()) {
+    // Without the match the overlay would duplicate every pinned book that is
+    // also in the index; better to drop the pins than to show doubles.
+    LOG_ERR("LIB", "recent-book lookup failed; overlay disabled");
+    pinnedTotal = 0;
+    pinnedRowsAscending.clear();
+  }
+  Storage.remove(PINNED_ROWS_SORTED_PATH);
+}
+
+// The store's books are looked up PINNED_BOOKS_PER_PASS at a time, and the rows
+// of those in the index sorted on the card.
+bool LibraryListActivity::writePinnedRowsAscending() {
+  FixedRecordCardSorter sorter(sizeof(uint16_t), isRowBefore, PINNED_ROWS_RUNS_PATH);
+  if (!sorter.isReady()) return false;
+  const uint16_t total = index.bookCount();
+  RecentBook book;
+  for (int firstRank = 0; firstRank < pinnedTotal; firstRank += PINNED_BOOKS_PER_PASS) {
+    const size_t bookCount = static_cast<size_t>(std::min(PINNED_BOOKS_PER_PASS, pinnedTotal - firstRank));
+    library::BookIdentity identities[PINNED_BOOKS_PER_PASS];
+    uint16_t rows[PINNED_BOOKS_PER_PASS];
+    for (size_t i = 0; i < bookCount; i++) {
+      if (!RECENT_BOOKS.readBookAt(firstRank + static_cast<int>(i), book)) return false;
+      identities[i].pathHash = library::clixPathHash(book.path.data(), book.path.size());
       // Size is only a lookup prefilter; 0 (stat failed, e.g. the index handle
       // is the card's one open reader) falls back to hash-only matching.
       identities[i].fileSize = 0;
       HalFile file;
-      if (Storage.openFileForRead("LIB", path.c_str(), file)) {
+      if (Storage.openFileForRead("LIB", book.path.c_str(), file)) {
         identities[i].fileSize = static_cast<uint32_t>(file.fileSize());
       }
     }
-    if (!index.recentRowsFor(identities, pinnedTotal, pinnedAscRows)) {
-      // Without the match the overlay would duplicate every pinned book that is
-      // also in the index; better to drop the pins than to show doubles.
-      LOG_ERR("LIB", "recent-book lookup failed; overlay disabled");
-      pinnedTotal = 0;
+    if (!index.recentRowsFor(identities, bookCount, rows)) return false;
+    for (size_t i = 0; i < bookCount; i++) {
+      if (rows[i] == 0xFFFF || rows[i] >= total) continue;
+      if (!sorter.addRecordAndWriteRunWhenFull(&rows[i])) return false;
     }
   }
-  refreshOverlap();
-}
 
-void LibraryListActivity::refreshOverlap() {
-  overlapCount = 0;
-  const int total = static_cast<int>(index.bookCount());
-  for (int i = 0; i < pinnedTotal; i++) {
-    if (pinnedAscRows[i] == 0xFFFF || pinnedAscRows[i] >= total) continue;
-    const uint16_t row =
-        isDescending(sortOrder) ? static_cast<uint16_t>(total - 1 - pinnedAscRows[i]) : pinnedAscRows[i];
-    overlapRows[overlapCount++] = row;
+  HalFile sortedRows;
+  if (!Storage.openFileForWrite("LIB", PINNED_ROWS_SORTED_PATH, sortedRows)) return false;
+  const bool written = sorter.writeSortedRecordsAndRemoveRunFile(sortedRows);
+  if (!sortedRows.close() || !written || !Storage.openFileForRead("LIB", PINNED_ROWS_SORTED_PATH, sortedRows)) {
+    return false;
   }
-  std::sort(overlapRows, overlapRows + overlapCount);
+  uint16_t row = 0;
+  uint16_t rowAddedLast = 0xFFFF;
+  bool added = true;
+  while (added && sortedRows.read(&row, sizeof(row)) == static_cast<int>(sizeof(row))) {
+    if (row == rowAddedLast) continue;
+    rowAddedLast = row;
+    added = pinnedRowsAscending.append(row);
+  }
+  sortedRows.close();
+  return added && pinnedRowsAscending.finishAppending();
 }
 
 void LibraryListActivity::openSelectedBook() {
   std::string path;
   if (selectedEntry() < pinnedCount()) {
-    const RecentBook* book = storeBook(selectedEntry());
-    if (!book) return;
-    path = book->path;
+    RecentBook book;
+    if (!readStoreBook(selectedEntry(), book)) return;
+    path = book.path;
   } else {
     if (!index.isOpen()) return;
     const uint16_t ordinal = index.ordinalForRow(sortOrder, static_cast<uint16_t>(rowFor(selectedEntry())));
@@ -343,10 +374,10 @@ void LibraryListActivity::showRecentBookOptions(const int entry) {
   std::string title;
   const bool isStoreRow = entry < pinnedCount();
   if (isStoreRow) {
-    const RecentBook* book = storeBook(entry);
-    if (!book) return;
-    path = book->path;
-    title = book->title;
+    RecentBook book;
+    if (!readStoreBook(entry, book)) return;
+    path = book.path;
+    title = book.title;
   } else {
     if (!index.isOpen()) return;
     const uint16_t ordinal = index.ordinalForRow(sortOrder, static_cast<uint16_t>(rowFor(entry)));
@@ -396,8 +427,8 @@ void LibraryListActivity::showRecentBookOptions(const int entry) {
 void LibraryListActivity::swipeDelete(const int entry) {
   activeNav().selected = entry + 1;
   if (isRecentSort(sortOrder) && entry < pinnedCount()) {
-    const RecentBook* book = storeBook(entry);
-    if (book) promptDeleteBookByPath(book->path, book->title);
+    RecentBook book;
+    if (readStoreBook(entry, book)) promptDeleteBookByPath(book.path, book.title);
   } else {
     promptDeleteBook(entry);
   }
@@ -573,7 +604,6 @@ void LibraryListActivity::selectTab(const int index, const bool toggleIfActive) 
   // must be rebuilt.
   applyFilter();
   activeTabIndex = index;
-  refreshOverlap();
   if (isShelfShown()) shelf.writeShelfFileWhenIndexChangedAndFindRecentEntries(this->index);
   // Tab changes happen only while the bar owns focus. A tab's remembered row
   // must not pull focus back into the list after the switch.
@@ -602,7 +632,7 @@ int LibraryListActivity::bookRowCount() const {
   // Pinned books already in the index are skipped below the pins, not doubled;
   // pinned books the index missed still show, so the difference stays split.
   const int pinned = pinnedCount();
-  return static_cast<int>(index.bookCount()) + (pinned > 0 ? pinned - overlapCount : 0);
+  return static_cast<int>(index.bookCount()) + (pinned > 0 ? pinned - static_cast<int>(pinnedRowsAscending.count()) : 0);
 }
 
 int LibraryListActivity::listCount() const {
@@ -616,16 +646,18 @@ int LibraryListActivity::listCount() const {
 // not reach this; the rest walk past the pinned books' own sort rows.
 int LibraryListActivity::rowFor(const int entry) const {
   if (!query.empty()) {
-    if (entry < 0 || entry >= static_cast<int>(filteredCount) || !filtered) return 0;
-    return filtered[entry];
+    if (entry < 0 || entry >= static_cast<int>(filteredCount)) return 0;
+    return filtered.valueAt(static_cast<uint32_t>(entry));
   }
   const int pinned = pinnedCount();
   if (pinned == 0) return entry;
-  int row = entry - pinned;
-  for (int i = 0; i < overlapCount; i++) {
-    if (overlapRows[i] <= row) row++;
-  }
-  return row;
+  // The entry counts the rows that are not pinned, from the end of the RecentAsc
+  // order when the newest come first.
+  const uint32_t place = static_cast<uint32_t>(entry - pinned);
+  if (!isDescending(sortOrder)) return static_cast<int>(pinnedRowsAscending.missingNumberAt(place));
+  const uint32_t total = index.bookCount();
+  const uint32_t unpinnedRows = total - pinnedRowsAscending.count();
+  return static_cast<int>(total - 1 - pinnedRowsAscending.missingNumberAt(unpinnedRows - 1 - place));
 }
 
 bool LibraryListActivity::groupable() const { return !degraded && !isRecentSort(sortOrder) && bookRowCount() > 0; }
@@ -640,16 +672,8 @@ uint32_t LibraryListActivity::titleInitialFor(const int entry) {
 bool LibraryListActivity::buildGroupStarts() {
   const int count = bookRowCount();
   if (count <= 0) return false;
-  if (groupCapacity < count) {
-    auto starts = makeUniqueNoThrow<uint16_t[]>(static_cast<size_t>(count));
-    if (!starts) {
-      LOG_ERR("LIB", "cannot allocate %u-byte group map", static_cast<unsigned>(count * sizeof(uint16_t)));
-      return false;
-    }
-    groupStarts = std::move(starts);
-    groupCapacity = static_cast<uint16_t>(count);
-  }
 
+  groupStarts.clear();
   groupCount = 0;
   uint32_t previousInitial = 0;
   std::string previousAuthor;
@@ -669,17 +693,31 @@ bool LibraryListActivity::buildGroupStarts() {
       startsGroup = startsGroup || initial != previousInitial;
       previousInitial = initial;
     }
-    if (startsGroup) groupStarts[groupCount++] = static_cast<uint16_t>(entry);
+    if (startsGroup && !groupStarts.append(static_cast<uint16_t>(entry))) break;
   }
-  LOG_DBG("LIB", "group map: %u groups, %u bytes", static_cast<unsigned>(groupCount),
-          static_cast<unsigned>(groupCapacity * sizeof(uint16_t)));
+  if (!groupStarts.finishAppending()) {
+    LOG_ERR("LIB", "cannot write the group map");
+    groupStarts.clear();
+    return false;
+  }
+  groupCount = static_cast<uint16_t>(groupStarts.count());
+  LOG_DBG("LIB", "group map: %u groups", static_cast<unsigned>(groupCount));
   return groupCount > 0;
 }
 
 int LibraryListActivity::groupForBook(const int bookEntry) const {
-  int group = 0;
-  while (group + 1 < groupCount && groupStarts[group + 1] <= bookEntry) group++;
-  return group;
+  // Group starts ascend: the last group that starts at or before the book, by halving.
+  int low = 0;
+  int high = groupCount;
+  while (high - low > 1) {
+    const int middle = low + (high - low) / 2;
+    if (groupStarts.valueAt(static_cast<uint32_t>(middle)) <= bookEntry) {
+      low = middle;
+    } else {
+      high = middle;
+    }
+  }
+  return low;
 }
 
 bool LibraryListActivity::collapseGroups(const int bookEntry) {
@@ -694,7 +732,7 @@ bool LibraryListActivity::collapseGroups(const int bookEntry) {
 
 void LibraryListActivity::expandGroup(const int groupEntry) {
   if (!groupsCollapsed || groupEntry < 0 || groupEntry >= groupCount) return;
-  const int bookEntry = groupStarts[groupEntry];
+  const int bookEntry = groupStarts.valueAt(static_cast<uint32_t>(groupEntry));
   groupsCollapsed = false;
   activeNav() = expandedNav;
   auto& nav = activeNav();
@@ -712,13 +750,13 @@ void LibraryListActivity::restoreExpandedList() {
 }
 
 // One pass over the sort order, keeping what matches. No index, no cache: at the
-// 4096-book format cap this is 4096 comparisons of at most 96 bytes. The result
-// array is allocated once with the exact upper bound and fails back to an
-// explicit message rather than letting vector growth abort the firmware.
+// 4096-book format cap this is 4096 comparisons of at most 96 bytes. A result
+// list that cannot be written fails back to an explicit message.
 void LibraryListActivity::applyFilter() {
+  forgetKeptRows();
   groupsCollapsed = false;
   groupCount = 0;
-  filtered.reset();
+  filtered.clear();
   filteredCount = 0;
   filterFailed = false;
   // The header shows the active query in place of the screen title, so the
@@ -730,21 +768,14 @@ void LibraryListActivity::applyFilter() {
   const int total = static_cast<int>(index.bookCount());
   if (total <= 0) return;
 
-  auto matches = makeUniqueNoThrow<uint16_t[]>(static_cast<size_t>(total));
-  if (!matches) {
-    LOG_ERR("LIB", "cannot allocate %u-byte search result buffer", static_cast<unsigned>(total * sizeof(uint16_t)));
-    filterFailed = true;
-    return;
-  }
-
-  uint16_t matchCount = 0;
+  bool listed = true;
   std::string author;
-  for (int row = 0; row < total; row++) {
+  for (int row = 0; listed && row < total; row++) {
     const uint16_t ordinal = index.ordinalForRow(sortOrder, static_cast<uint16_t>(row));
     library::ClixRecord record{};
     if (ordinal == 0xFFFF || !index.readRecord(ordinal, record)) continue;
     if (library::matchesQuery(std::string_view(record.fold, record.foldLen), needle)) {
-      matches[matchCount++] = static_cast<uint16_t>(row);
+      listed = filtered.append(static_cast<uint16_t>(row));
       continue;
     }
     // The stored fold covers the title only, so the author has to be read and
@@ -753,11 +784,16 @@ void LibraryListActivity::applyFilter() {
     // Alice Hunter is the case the shelf exists to answer.
     author.clear();
     if (index.readAuthor(record, author) && library::matchesQuery(library::fold(author), needle)) {
-      matches[matchCount++] = static_cast<uint16_t>(row);
+      listed = filtered.append(static_cast<uint16_t>(row));
     }
   }
-  filtered = std::move(matches);
-  filteredCount = matchCount;
+  if (!listed || !filtered.finishAppending()) {
+    LOG_ERR("LIB", "cannot write the search result list");
+    filtered.clear();
+    filterFailed = true;
+    return;
+  }
+  filteredCount = static_cast<uint16_t>(filtered.count());
 }
 
 // Staged back-out, shared by the Back button and the header's back arrow:
@@ -804,11 +840,11 @@ bool LibraryListActivity::rowTextFor(const int entry, std::string& title, std::s
   author.clear();
   if (fileName) fileName->clear();
   if (entry < pinnedCount()) {
-    const RecentBook* book = storeBook(entry);
-    if (!book) return false;
-    title = book->title;
-    author = book->author;
-    if (fileName) *fileName = book->path;
+    RecentBook book;
+    if (!readStoreBook(entry, book)) return false;
+    title = book.title;
+    author = book.author;
+    if (fileName) *fileName = book.path;
     return true;
   }
   const uint16_t ordinal = index.ordinalForRow(sortOrder, static_cast<uint16_t>(rowFor(entry)));
@@ -839,7 +875,184 @@ bool LibraryListActivity::handleCustomInput() {
     return true;
   }
 
+  keepNeighbouringRowsAndLoadTheirGlyphsWhileIdle();
   return false;
+}
+
+uint32_t LibraryListActivity::viewOfKeptRows() const {
+  const bool shelfShown = isShelfShown();
+  return static_cast<uint32_t>(listCount()) << 12 | static_cast<uint32_t>(sortOrder) << 4 |
+         static_cast<uint32_t>(activeTabIndex) << 2 | (shelfShown ? 2u : 0u) | (query.empty() ? 0u : 1u);
+}
+
+// viewOfKeptRows() and whether the rows are those of an open folder or of collapsed groups.
+uint32_t LibraryListActivity::viewShown() const {
+  uint32_t view = viewOfKeptRows();
+  if (groupsCollapsed) view ^= 0x40000000u;
+  if (isShelfShown() && shelf.isFolderOpen()) {
+    view ^= 0x80000000u ^ (static_cast<uint32_t>(shelf.openEntryPosition()) << 20);
+  }
+  return view;
+}
+
+bool LibraryListActivity::selectionMoveChangesOnlyRows() const { return viewBuiltKnown && viewShown() == viewBuilt; }
+
+void LibraryListActivity::forgetKeptRows() {
+  for (KeptRow& row : keptRows) row.entry = -1;
+  viewBuiltKnown = false;
+  keptRowsShown = false;
+  keptRowGlyphsLoaded = false;
+  shownRowGlyphsLoaded = false;
+  neighbouringRowsKept = false;
+}
+
+void LibraryListActivity::dropKeptRowsOfOtherViewAndSetShownPage(const size_t rowsPerPage, const int top) {
+  const size_t rowsKept = rowsPerPage * (KEPT_PAGES + 1);
+  const uint32_t view = viewOfKeptRows();
+  if (keptRows.size() != rowsKept || view != keptRowsView) {
+    keptRows.assign(rowsKept, KeptRow{});
+    keptRowsView = view;
+    keptRowGlyphsLoaded = false;
+    shownRowGlyphsLoaded = false;
+  }
+  if (top != keptRowsTop) {
+    neighbouringRowsKept = false;
+    shownRowGlyphsLoaded = false;
+  }
+  keptRowsTop = top;
+  keptRowsPerPage = static_cast<int>(rowsPerPage);
+  keptRowsShown = true;
+}
+
+bool LibraryListActivity::readRow(const int entry, KeptRow& row) {
+  row.title.clear();
+  row.detail.clear();
+  row.file.clear();
+  row.initial = 0;
+  row.folder = false;
+  if (!isShelfShown()) {
+    if (!rowTextFor(entry, row.title, row.detail, &row.file)) return false;
+    if (!isRecentSort(sortOrder) && !isAuthorSort(sortOrder)) row.initial = titleInitialFor(entry);
+    return true;
+  }
+  const LibraryBookShelf::Entry shelfEntry = shelf.entry(entry);
+  if (shelfEntry.path.empty()) return false;
+  row.title = shelfEntry.name;
+  row.folder = shelfEntry.fileCount > 1;
+  if (!row.folder) {
+    row.file = shelfEntry.path;
+    return true;
+  }
+  char text[160];
+  if (shelfEntry.recentFile.empty()) {
+    snprintf(text, sizeof(text), tr(STR_LIBRARY_BOOK_FILES_FORMAT), static_cast<int>(shelfEntry.fileCount));
+  } else {
+    snprintf(text, sizeof(text), tr(STR_LIBRARY_BOOK_LAST_READ_FORMAT), shelfEntry.recentFile.c_str());
+  }
+  row.detail = text;
+  return true;
+}
+
+const LibraryListActivity::KeptRow* LibraryListActivity::keepRowAt(const int entry) {
+  KeptRow& row = keptRows[static_cast<size_t>(entry) % keptRowsNearShown()];
+  if (row.entry == entry) return &row;
+  // Kept as a row of the other end of the list, which the list has now come to: it changes places.
+  for (size_t slot = keptRowsNearShown(); slot < keptRows.size(); ++slot) {
+    if (keptRows[slot].entry != entry) continue;
+    std::swap(row, keptRows[slot]);
+    keptRows[slot].entry = -1;
+    return &row;
+  }
+  row.entry = -1;
+  if (!readRow(entry, row)) return nullptr;
+  row.entry = entry;
+  keptRowGlyphsLoaded = false;
+  return &row;
+}
+
+// One reading of each font for every kept row at once: the rows of the page shown first, so that
+// they are the ones loaded when not all fit, then the page after it, then the page before it.
+// With `shownPageOnly`, the rows of the page shown alone: what drawing them has to wait for.
+void LibraryListActivity::loadGlyphsOfKeptRows(const bool shownPageOnly) {
+  if (shownPageOnly ? shownRowGlyphsLoaded : keptRowGlyphsLoaded) return;
+  struct TextOfKeptRows {
+    const LibraryListActivity* list;
+    bool details;
+  };
+  const auto textOfKeptRow = [](const void* context, const uint32_t place) -> const char* {
+    const auto& texts = *static_cast<const TextOfKeptRows*>(context);
+    const LibraryListActivity& list = *texts.list;
+    const int perPage = list.keptRowsPerPage;
+    const int placeInt = static_cast<int>(place);
+    if (place >= list.keptRowsNearShown()) {
+      // The rows of the other end of the list come last.
+      const KeptRow& row = list.keptRows[place];
+      if (row.entry < 0) return nullptr;
+      return texts.details ? row.detail.c_str() : row.title.c_str();
+    }
+    const int entry = placeInt < 2 * perPage ? list.keptRowsTop + placeInt : list.keptRowsTop - (placeInt - 2 * perPage) - 1;
+    if (entry < 0) return nullptr;
+    const KeptRow& row = list.keptRows[static_cast<size_t>(entry) % list.keptRowsNearShown()];
+    if (row.entry != entry) return nullptr;
+    return texts.details ? row.detail.c_str() : row.title.c_str();
+  };
+  const TextOfKeptRows titles{this, false};
+  const TextOfKeptRows details{this, true};
+  const auto rowCount = static_cast<uint32_t>(shownPageOnly ? static_cast<size_t>(keptRowsPerPage) : keptRows.size());
+  const bool boldTitles = UITheme::getInstance().getMetrics().listTitleBold;
+  renderer.prewarmFallbackText(uiScaleSpec().bodyFontId, textOfKeptRow, &titles, rowCount,
+                               boldTitles ? EpdFontFamily::BOLD : EpdFontFamily::REGULAR);
+  renderer.prewarmFallbackText(uiScaleSpec().smallFontId, textOfKeptRow, &details, rowCount);
+  shownRowGlyphsLoaded = true;
+  if (!shownPageOnly) keptRowGlyphsLoaded = true;
+}
+
+// A row a time it is asked, so that a button pressed meanwhile waits for one row at most. Once the
+// rows of both pages are kept, their characters' shapes are loaded in one go.
+void LibraryListActivity::keepNeighbouringRowsAndLoadTheirGlyphsWhileIdle() {
+  if (!keptRowsShown || (neighbouringRowsKept && keptRowGlyphsLoaded)) return;
+  if (mappedInput.isPressed(MappedInputManager::Button::NavNext) ||
+      mappedInput.isPressed(MappedInputManager::Button::NavPrevious) ||
+      mappedInput.isPressed(MappedInputManager::Button::Confirm) ||
+      mappedInput.isPressed(MappedInputManager::Button::Back)) {
+    return;
+  }
+  RenderLock lock(RenderLock::Mode::Try);
+  if (!lock.ownsLock() || !keptRowsShown || viewOfKeptRows() != keptRowsView || !index.isOpen()) return;
+
+  const int count = listCount();
+  const int firstAfter = keptRowsTop + keptRowsPerPage;
+  for (int place = 0; place < 2 * keptRowsPerPage && !neighbouringRowsKept; ++place) {
+    const int entry = place < keptRowsPerPage ? firstAfter + place : keptRowsTop - (place - keptRowsPerPage) - 1;
+    if (entry < 0 || entry >= count) continue;
+    if (keptRows[static_cast<size_t>(entry) % keptRowsNearShown()].entry == entry) continue;
+    // A row that cannot be read ends the keeping for this page, or it would be tried without end.
+    if (keepRowAt(entry)) return;
+    break;
+  }
+  // The page at the other end of the list, when the page shown is at one end: stepping past
+  // that end lands there. A list short enough has all its rows among the ones near the shown.
+  const int rowsNearShown = static_cast<int>(keptRowsNearShown());
+  const bool atStart = keptRowsTop < keptRowsPerPage;
+  const bool atEnd = keptRowsTop + 2 * keptRowsPerPage >= count;
+  for (int place = 0; place < keptRowsPerPage && !neighbouringRowsKept && (atStart || atEnd); ++place) {
+    const int entry = atStart ? count - 1 - place : place;
+    if (entry < 0 || entry >= count) break;
+    if (count <= rowsNearShown) {
+      if (keptRows[static_cast<size_t>(entry)].entry == entry) continue;
+      if (keepRowAt(entry)) return;
+      break;
+    }
+    KeptRow& row = keptRows[static_cast<size_t>(rowsNearShown + place)];
+    if (row.entry == entry || keptRows[static_cast<size_t>(entry % rowsNearShown)].entry == entry) continue;
+    row.entry = -1;
+    if (!readRow(entry, row)) break;
+    row.entry = entry;
+    keptRowGlyphsLoaded = false;
+    return;
+  }
+  neighbouringRowsKept = true;
+  loadGlyphsOfKeptRows(false);
 }
 
 bool LibraryListActivity::handleButtons() {
@@ -950,6 +1163,11 @@ void LibraryListActivity::buildShelfRows(UiScreen& screen) {
 
   const int windowStart = static_cast<int>(props.topIndex);
   const std::string recentFile = folderOpen ? shelf.openFolderEntry().recentFile : std::string();
+  if (folderOpen) {
+    keptRowsShown = false;
+  } else {
+    dropKeptRowsOfOtherViewAndSetShownPage(cap, windowStart);
+  }
   int rows = 0;
   for (int entry = windowStart; entry < count && rows < static_cast<int>(cap); entry++, rows++) {
     std::string& label = winTitles[static_cast<size_t>(rows)];
@@ -962,21 +1180,14 @@ void LibraryListActivity::buildShelfRows(UiScreen& screen) {
       item.icon = listIconFor(UITheme::getFileIcon(fileName), 32);
       if (!recentFile.empty() && label == recentFile) item.value = tr(STR_LIBRARY_BOOK_READING);
     } else {
-      const LibraryBookShelf::Entry& shelfEntry = shelf.entry(entry);
-      label = shelfEntry.name;
-      if (shelf.isFolder(entry)) {
-        if (!shelfEntry.recentFile.empty()) {
-          char lastRead[160];
-          snprintf(lastRead, sizeof(lastRead), tr(STR_LIBRARY_BOOK_LAST_READ_FORMAT), shelfEntry.recentFile.c_str());
-          detail = lastRead;
-        } else {
-          char files[32];
-          snprintf(files, sizeof(files), tr(STR_LIBRARY_BOOK_FILES_FORMAT), static_cast<int>(shelfEntry.fileCount));
-          detail = files;
-        }
+      const KeptRow* row = keepRowAt(entry);
+      if (!row) continue;
+      label = row->title;
+      if (row->folder) {
+        detail = row->detail;
         item.subtitle = detail.c_str();
       } else {
-        item.icon = listIconFor(UITheme::getFileIcon(shelfEntry.path), 32);
+        item.icon = listIconFor(UITheme::getFileIcon(row->file), 32);
       }
     }
     item.label = label.c_str();
@@ -987,10 +1198,13 @@ void LibraryListActivity::buildShelfRows(UiScreen& screen) {
   props.items = winItems.data();
   props.itemsWindowFirst = static_cast<uint16_t>(windowStart);
   props.itemsWindowCount = static_cast<uint16_t>(winItems.size());
+  if (keptRowsShown) loadGlyphsOfKeptRows(true);
   screen.list(props);
 }
 
 void LibraryListActivity::buildRows(UiScreen& screen) {
+  viewBuilt = viewShown();
+  viewBuiltKnown = true;
   if (isShelfShown()) {
     buildShelfRows(screen);
     return;
@@ -1027,12 +1241,17 @@ void LibraryListActivity::buildRows(UiScreen& screen) {
   rowFile.reserve(128);
   // Capture this after syncTabListViewport(), which may clamp nav.top.
   const int windowStart = static_cast<int>(props.topIndex);
+  if (groupsCollapsed) {
+    keptRowsShown = false;
+  } else {
+    dropKeptRowsOfOtherViewAndSetShownPage(cap, windowStart);
+  }
   for (int entry = windowStart; entry < count && rows < static_cast<int>(cap); entry++) {
     std::string& title = winTitles[static_cast<size_t>(rows)];
     std::string& author = winAuthors[static_cast<size_t>(rows)];
     fui::ListItem item;
     if (groupsCollapsed) {
-      const int bookEntry = groupStarts[entry];
+      const int bookEntry = groupStarts.valueAt(static_cast<uint32_t>(entry));
       if (authorGrouped) {
         rowTextFor(bookEntry, title, author);
         formatAuthorHeading(author, title);
@@ -1040,13 +1259,17 @@ void LibraryListActivity::buildRows(UiScreen& screen) {
         formatInitialHeading(titleInitialFor(bookEntry), title);
       }
     } else {
-      if (!rowTextFor(entry, title, author, &rowFile)) continue;
+      const KeptRow* row = keepRowAt(entry);
+      if (!row) continue;
+      title = row->title;
+      author = row->detail;
+      rowFile = row->file;
       uint32_t initial = 0;
       bool startsGroup = false;
       if (authorGrouped) {
         startsGroup = rows == 0 || author != winAuthors[static_cast<size_t>(rows - 1)];
       } else if (grouped) {
-        initial = titleInitialFor(entry);
+        initial = row->initial;
         startsGroup = rows == 0 || initial != previousInitial;
         previousInitial = initial;
       }
@@ -1075,6 +1298,7 @@ void LibraryListActivity::buildRows(UiScreen& screen) {
 #if FREEINK_CAP_TOUCH
   configureSwipeDelete(screen, props);
 #endif
+  if (keptRowsShown) loadGlyphsOfKeptRows(true);
   screen.list(props);
 #if defined(ENABLE_SERIAL_LOG) && LOG_LEVEL >= 2
   const int next = nav.drawnRows;
@@ -1237,6 +1461,17 @@ void LibraryListActivity::drawHoldHelp() const {
 void LibraryListActivity::render(RenderLock&& lock) {
   if (optionPopup.processRender(renderer, mappedInput)) return;
   UiTabListActivity::render(std::move(lock));
+}
+
+// The line above the button hints: which book is selected, and beside it the help for holding.
+void LibraryListActivity::drawFooterPartsThatFollowSelection() {
+  const auto& metrics = UITheme::getInstance().getMetrics();
+  const int lineHeight = renderer.getLineHeight(SMALL_FONT_ID);
+  const Rect area = UITheme::getContentArea(renderer);
+  const int y = area.y + area.height - metrics.buttonHintsHeight - lineHeight;
+  renderer.fillRect(0, y, renderer.getScreenWidth(), lineHeight, false);
+  drawPositionReadout();
+  drawHoldHelp();
 }
 
 void LibraryListActivity::drawFooter() {

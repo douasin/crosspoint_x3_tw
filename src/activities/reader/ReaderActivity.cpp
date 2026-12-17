@@ -87,6 +87,11 @@ void ReaderActivity::onEnter() {
 
   {
     RenderLock lock;
+    // Glyphs cached for the screen the reader was opened from would otherwise stay through
+    // the book load, which needs the heap when the book's caches are built.
+    if (auto* fontCache = renderer.getFontCacheManager()) {
+      fontCache->releaseSdFontCaches();
+    }
     sdFontSystem.ensureLoaded(renderer);
   }
   applyInitialOrientation();

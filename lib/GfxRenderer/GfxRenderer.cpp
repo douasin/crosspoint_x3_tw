@@ -490,7 +490,9 @@ enum class TextRotation { None, Rotated90CW };
 // In text set on its side to be read top to bottom, the characters that stand upright: CJK
 // ideographs, kana, bopomofo, hangul, the full-width forms, and symbols such as circled numbers.
 // Brackets, dashes and the wave dash keep the turn of the line, which is the form they take in
-// vertical text.
+// vertical text. The forms that are drawn for vertical text already (U+FE10 to U+FE19 and U+FE30
+// to U+FE48: brackets, dashes and marks as they look in a column) stand upright, or the turn of
+// the line would turn them a second time.
 static bool isUprightInTurnedText(const uint32_t cp) {
   // Circled and enclosed numbers and letters, box drawing, shapes, the miscellaneous symbols and dingbats.
   if (cp >= 0x2460 && cp <= 0x27BF) return true;
@@ -501,6 +503,8 @@ static bool isUprightInTurnedText(const uint32_t cp) {
   if (cp <= 0x9FFF) return true;                    // radicals, CJK punctuation, kana, bopomofo, ideographs
   if (cp >= 0xAC00 && cp <= 0xD7AF) return true;    // hangul
   if (cp >= 0xF900 && cp <= 0xFAFF) return true;    // compatibility ideographs
+  if (cp >= 0xFE10 && cp <= 0xFE19) return true;    // vertical forms
+  if (cp >= 0xFE30 && cp <= 0xFE48) return true;    // vertical forms among the compatibility forms
   if (cp >= 0x20000 && cp <= 0x3FFFF) return true;  // ideograph extensions
   if (cp < 0xFF00 || cp > 0xFFEF) return false;
   switch (cp) {  // full-width brackets, dashes, the equals sign and the tilde

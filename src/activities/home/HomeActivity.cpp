@@ -41,17 +41,18 @@ int HomeActivity::getMenuItemCount() const {
 
 void HomeActivity::loadRecentBooks(int maxBooks) {
   recentBooks.clear();
-  const auto& books = RECENT_BOOKS.getBooks();
-  recentBooks.reserve(coverGridUi ? maxBooks : std::min(static_cast<int>(books.size()), maxBooks));
+  const int bookCount = RECENT_BOOKS.getCount();
+  recentBooks.reserve(coverGridUi ? maxBooks : std::min(bookCount, maxBooks));
 
-  for (const RecentBook& book : books) {
+  RecentBook book;
+  for (int rank = 0; rank < bookCount; ++rank) {
     // Limit to maximum number of recent books
     if (recentBooks.size() >= maxBooks) {
       break;
     }
 
     // Skip if file no longer exists
-    if (RecentBooksStore::isMissing(book)) {
+    if (!RECENT_BOOKS.readBookAt(rank, book) || RecentBooksStore::isMissing(book)) {
       continue;
     }
 
@@ -75,10 +76,18 @@ void HomeActivity::fillCoverGridFromLibrary() {
   auto& record = reader->record;
   if (!index.open(library::libraryIndexPath())) {
     index.close();
-    GUI.drawPopup(renderer, tr(STR_LIBRARY_REBUILDING));
     library::BuildStats stats;
-    if (!library::buildLibraryIndex("/", stats, SETTINGS.libraryUseMetadata != 0) ||
-        !index.open(library::libraryIndexPath())) {
+    bool built = false;
+    {
+      // Reading a new book's title unpacks parts of the book, which takes over 40 KB. Nothing is
+      // drawn during the build, so the frame buffer's memory is lent for it. The home screen is
+      // drawn in full afterwards.
+      RenderLock lock;
+      GUI.drawPopup(renderer, tr(STR_LIBRARY_REBUILDING));
+      GfxRenderer::FrameBufferLoan loan(renderer);
+      built = library::buildLibraryIndex("/", stats, SETTINGS.libraryUseMetadata != 0);
+    }
+    if (!built || !index.open(library::libraryIndexPath())) {
       LOG_ERR("HOME", "Cannot populate cover grid from library");
       return;
     }

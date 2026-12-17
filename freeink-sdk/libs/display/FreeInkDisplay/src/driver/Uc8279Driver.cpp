@@ -75,6 +75,9 @@ void Uc8279Driver::grayWindowIn(EpdBus& bus) {
   // Y 0..527 in gate space, PT_SCAN=1. Keeps plane writes/refresh at 99-byte
   // rows so they align (normal mode would use the 800x600 frame).
   static const uint8_t kFullWindow[9] = {0x00, 0x00, 0x03, 0x17, 0x00, 0x00, 0x02, 0x0F, 0x01};
+  // Every path that comes through here writes the planes or refreshes outside the plain B/W
+  // refresh: what the planes hold is no longer what the kept numbers describe.
+  _signatureKnown = false;
   bus.cmd(CMD_PARTIAL_IN);
   bus.cmdData(CMD_PARTIAL_WINDOW, kFullWindow, 9);
 }
@@ -103,6 +106,7 @@ void Uc8279Driver::initController(EpdBus& bus) {
   _isScreenOn = false;
   _firstRefresh = true;
   _oldPlaneValid = false;
+  _signatureKnown = false;
   // Force the first two content paints after boot to GC. CrossPoint paints the
   // boot splash and then home both with FAST; without this, home would be a DU
   // differential over the splash (light waveform -> the splash ghosts through).
@@ -143,6 +147,17 @@ bool Uc8279Driver::displayStart(EpdBus &bus, const uint8_t *fb,
   const bool useGc = (mode != RefreshMode::Fast) || !_oldPlaneValid ||
                      _forceFullSyncNext || _initialFullsRemaining > 0;
 
+  // The numbers are kept for every frame shown; only a plain fast refresh is narrowed by them.
+  bool nothingDiffers = false;
+  const bool changedPartKnown = keepSignatureAndSetWindowToChangedPart(fb, nothingDiffers);
+  if (useGc || paintDestination) {
+    setWindowToWholeFrame();
+  } else if (!changedPartKnown && nothingDiffers && !turnOff) {
+    // The frame is the one on the panel: a differential refresh would drive nothing.
+    _pendingRefresh = false;
+    return true;
+  }
+
   if (paintDestination) {
     grayWindowIn(bus);
     bus.sendPlaneFlippedInverted(CMD_DTM1, fb, _h, _wb);
@@ -162,7 +177,8 @@ bool Uc8279Driver::displayStart(EpdBus &bus, const uint8_t *fb,
     bus.cmd(CMD_PARTIAL_OUT);
   }
 
-  bus.cmd(CMD_PARTIAL_IN);  // enter the full-panel PTL window set in init
+  bus.cmd(CMD_PARTIAL_IN);
+  sendWindow(bus);  // the whole frame, or the part of it that changed
 
   // KW planes: OLD (0x10) + NEW (0x13). Seed OLD white ONLY on the first paint
   // (no previous frame exists yet); every later refresh diffs against the OLD
@@ -171,7 +187,7 @@ bool Uc8279Driver::displayStart(EpdBus &bus, const uint8_t *fb,
     bus.fillPlane(CMD_DTM1, 0xFF, _h, _wb);
     bus.cmd(CMD_DATA_STOP);
   }
-  bus.sendPlaneFlipped(CMD_DTM2, fb, _h, _wb);
+  sendWindowOfPlane(bus, CMD_DTM2, fb);
   bus.cmd(CMD_DATA_STOP);
 
   // Refresh setup (RE order, FUN_42015786 GC / FUN_4201580a DU): CDI, then the
@@ -179,7 +195,7 @@ bool Uc8279Driver::displayStart(EpdBus &bus, const uint8_t *fb,
   // to the AA pre-conditioning pass (FUN_42015944), not plain GC/DU refreshes.
   bus.cmd(CMD_VCOM_DATA_INTERVAL);
   bus.data(_firstRefresh ? kUc8279X3_CdiFirst : kUc8279X3_CdiLater);
-  loadBank(bus, useGc ? kUc8279X3_BwGc : kUc8279X3_BwDu);
+  loadBank(bus, useGc ? kUc8279X3_BwGc : (_customDuBank ? _customDuBank : kUc8279X3_BwDu));
   _pendingUsedGc = useGc;
 
   if (!_isScreenOn) {
@@ -215,7 +231,7 @@ void Uc8279Driver::displayFinish(EpdBus& bus, const uint8_t* fb) {
   // (792x528 addressing), so DTM1 must use the same window or the two planes
   // misalign and the DU diff drives garbage (the new frame never appears — a
   // full-frame GC hides this because it flashes every pixel regardless).
-  bus.sendPlaneFlipped(CMD_DTM1, fb, _h, _wb);
+  sendWindowOfPlane(bus, CMD_DTM1, fb);
   bus.cmd(CMD_DATA_STOP);
   bus.cmd(CMD_PARTIAL_OUT);
   _oldPlaneValid = true;
@@ -230,6 +246,101 @@ void Uc8279Driver::displayFinish(EpdBus& bus, const uint8_t* fb) {
     bus.waitBusy(" 8279_POF");
     _isScreenOn = false;
   }
+}
+
+void Uc8279Driver::setWindowToWholeFrame() {
+  _windowRowStart = 0;
+  _windowRowEnd = static_cast<uint16_t>(_h - 1);
+  _windowColumnStart = 0;
+  _windowColumnEnd = static_cast<uint16_t>(_wb - 1);
+}
+
+bool Uc8279Driver::keepSignatureAndSetWindowToChangedPart(const uint8_t* fb, bool& nothingDiffers) {
+  nothingDiffers = false;
+  setWindowToWholeFrame();
+  constexpr uint16_t MAX_COLUMNS = 128;
+  if (_wb > MAX_COLUMNS) return false;
+  if (!_rowSignature || !_columnSignature) {
+    _rowSignature.reset(new (std::nothrow) uint32_t[_h]);
+    _columnSignature.reset(new (std::nothrow) uint32_t[_wb]);
+    _signatureKnown = false;
+    if (!_rowSignature || !_columnSignature) {
+      _rowSignature.reset();
+      _columnSignature.reset();
+      return false;
+    }
+  }
+  // FNV-1a over the bytes of each row, and of each byte column.
+  constexpr uint32_t FNV_OFFSET = 2166136261u;
+  constexpr uint32_t FNV_PRIME = 16777619u;
+  uint32_t columns[MAX_COLUMNS];
+  for (uint16_t column = 0; column < _wb; column++) columns[column] = FNV_OFFSET;
+  int rowStart = -1;
+  int rowEnd = -1;
+  for (uint16_t y = 0; y < _h; y++) {
+    const uint8_t* const row = fb + static_cast<uint32_t>(y) * _wb;
+    uint32_t signature = FNV_OFFSET;
+    for (uint16_t column = 0; column < _wb; column++) {
+      signature = (signature ^ row[column]) * FNV_PRIME;
+      columns[column] = (columns[column] ^ row[column]) * FNV_PRIME;
+    }
+    if (signature != _rowSignature[y]) {
+      if (rowStart < 0) rowStart = y;
+      rowEnd = y;
+    }
+    _rowSignature[y] = signature;
+  }
+  int columnStart = -1;
+  int columnEnd = -1;
+  for (uint16_t column = 0; column < _wb; column++) {
+    if (columns[column] != _columnSignature[column]) {
+      if (columnStart < 0) columnStart = column;
+      columnEnd = column;
+    }
+    _columnSignature[column] = columns[column];
+  }
+  const bool known = _signatureKnown;
+  _signatureKnown = true;
+  if (!known) return false;
+  if (rowStart < 0 || columnStart < 0) {
+    nothingDiffers = true;
+    return false;
+  }
+  _windowRowStart = static_cast<uint16_t>(rowStart);
+  _windowRowEnd = static_cast<uint16_t>(rowEnd);
+  _windowColumnStart = static_cast<uint16_t>(columnStart);
+  _windowColumnEnd = static_cast<uint16_t>(columnEnd);
+  return true;
+}
+
+// The window in the controller's terms: X in pixels, a multiple of 8 wide; Y in gate space, where
+// row y of the frame lives at gate H-1-y.
+void Uc8279Driver::sendWindow(EpdBus& bus) {
+  const uint16_t xStart = static_cast<uint16_t>(_windowColumnStart * 8);
+  const uint16_t xEnd = static_cast<uint16_t>(_windowColumnEnd * 8 + 7);
+  const uint16_t gateYStart = static_cast<uint16_t>((_h - 1) - _windowRowEnd);
+  const uint16_t gateYEnd = static_cast<uint16_t>((_h - 1) - _windowRowStart);
+  const uint8_t win[9] = {static_cast<uint8_t>(xStart >> 8),
+                          static_cast<uint8_t>(xStart & 0xFF),
+                          static_cast<uint8_t>(xEnd >> 8),
+                          static_cast<uint8_t>(xEnd & 0xFF),
+                          static_cast<uint8_t>(gateYStart >> 8),
+                          static_cast<uint8_t>(gateYStart & 0xFF),
+                          static_cast<uint8_t>(gateYEnd >> 8),
+                          static_cast<uint8_t>(gateYEnd & 0xFF),
+                          0x01};
+  bus.cmdData(CMD_PARTIAL_WINDOW, win, 9);
+}
+
+// Rows bottom-first, as the whole-frame write sends them, so they land on the same gates.
+void Uc8279Driver::sendWindowOfPlane(EpdBus& bus, uint8_t ramCmd, const uint8_t* plane) {
+  const uint16_t widthBytes = static_cast<uint16_t>(_windowColumnEnd - _windowColumnStart + 1);
+  bus.cmd(ramCmd);
+  auto txn = bus.beginTxn();
+  for (int y = _windowRowEnd; y >= static_cast<int>(_windowRowStart); y--) {
+    txn.writeBytes(plane + static_cast<uint32_t>(y) * _wb + _windowColumnStart, widthBytes);
+  }
+  txn.end();
 }
 
 void Uc8279Driver::requestResync(uint8_t settlePasses) {
@@ -284,6 +395,7 @@ void Uc8279Driver::copyGrayscaleMsb(EpdBus& bus, const uint8_t* msb) {
 void Uc8279Driver::writeGrayscalePlaneStrip(EpdBus& bus, GrayPlane plane, const uint8_t* rows, uint16_t yStart,
                                             uint16_t numRows) {
   if (!rows || numRows == 0 || yStart >= _h || numRows > _h - yStart) return;
+  _signatureKnown = false;
   // PTL partial-window in GATE space (logical row y lives at gate H-1-y), rows
   // emitted bottom-first so they land on the same gates the full-frame write
   // uses — same idiom as the UC8253 sibling (fixes AA banding).

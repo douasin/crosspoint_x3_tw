@@ -29,6 +29,99 @@ Epub::Epub(std::string filepath, const std::string& cacheDir) : filepath(std::mo
   cachePath = cacheDir + "/epub_" + std::to_string(std::hash<std::string>{}(this->filepath));
 }
 
+EpubCssFileList::EpubCssFileList(const std::string& cachePath)
+    : pathsFilePath(cachePath + "/.css_paths.tmp"), recordsFilePath(cachePath + "/.css_records.tmp") {}
+
+EpubCssFileList::~EpubCssFileList() {
+  // Explicit close() required before remove.
+  if (pathsFile) pathsFile.close();
+  if (recordsFile) recordsFile.close();
+  for (const std::string* path : {&pathsFilePath, &recordsFilePath}) {
+    if (Storage.exists(path->c_str())) Storage.remove(path->c_str());
+  }
+}
+
+void EpubCssFileList::append(const std::string_view path) {
+  if (ioFailed || pathCount == UINT16_MAX) return;
+  if (!pathsFile && (!Storage.openFileForWrite("EBP", pathsFilePath, pathsFile) ||
+                     !Storage.openFileForWrite("EBP", recordsFilePath, recordsFile))) {
+    LOG_ERR("EBP", "Could not create the CSS file list");
+    ioFailed = true;
+    return;
+  }
+  Record record = {};
+  record.pathHash = ZipFile::fnvHash64(path.data(), path.size());
+  record.pathOffset = pathBytes;
+  record.pathLength = static_cast<uint32_t>(path.size());
+  if (!pathsFile.seek(pathBytes) || pathsFile.write(path.data(), path.size()) != path.size() ||
+      !recordsFile.seek(static_cast<size_t>(pathCount) * sizeof(Record)) ||
+      recordsFile.write(&record, sizeof(record)) != sizeof(record)) {
+    LOG_ERR("EBP", "Could not write the CSS file list");
+    ioFailed = true;
+    return;
+  }
+  pathBytes += record.pathLength;
+  pathCount++;
+}
+
+bool EpubCssFileList::readRecords(const uint16_t first, const uint16_t recordCount, Record* records) {
+  const size_t byteCount = recordCount * sizeof(Record);
+  return recordsFile.seek(static_cast<size_t>(first) * sizeof(Record)) &&
+         recordsFile.read(records, byteCount) == static_cast<int>(byteCount);
+}
+
+int EpubCssFileList::indexOf(const std::string_view path) {
+  constexpr uint16_t RECORDS_PER_READ = 16;
+  Record records[RECORDS_PER_READ];
+  const uint64_t pathHash = ZipFile::fnvHash64(path.data(), path.size());
+  std::string listedPath;
+  for (uint16_t first = 0; first < pathCount; first += RECORDS_PER_READ) {
+    const uint16_t recordCount = std::min<uint16_t>(RECORDS_PER_READ, static_cast<uint16_t>(pathCount - first));
+    if (!readRecords(first, recordCount, records)) return -1;
+    for (uint16_t i = 0; i < recordCount; i++) {
+      if (records[i].pathHash != pathHash || records[i].pathLength != path.size()) continue;
+      if (readPath(static_cast<uint16_t>(first + i), listedPath) && listedPath == path) return first + i;
+    }
+  }
+  return -1;
+}
+
+bool EpubCssFileList::readPath(const uint16_t index, std::string& path) {
+  Record record;
+  if (index >= pathCount || !readRecords(index, 1, &record)) return false;
+  path.resize(record.pathLength);
+  return pathsFile.seek(record.pathOffset) &&
+         pathsFile.read(path.data(), record.pathLength) == static_cast<int>(record.pathLength);
+}
+
+void EpubCssFileList::setContentKey(const uint16_t index, const uint64_t contentKey) {
+  Record record;
+  if (index >= pathCount || !readRecords(index, 1, &record)) return;
+  record.contentKey = contentKey;
+  if (!recordsFile.seek(static_cast<size_t>(index) * sizeof(Record)) ||
+      recordsFile.write(&record, sizeof(record)) != sizeof(record)) {
+    LOG_ERR("EBP", "Could not record the content key of CSS file %u", static_cast<unsigned>(index));
+  }
+}
+
+uint64_t EpubCssFileList::contentKeyOf(const uint16_t index) {
+  Record record;
+  return index < pathCount && readRecords(index, 1, &record) ? record.contentKey : 0;
+}
+
+bool EpubCssFileList::isContentKeyOfEarlierPath(const uint16_t index, const uint64_t contentKey) {
+  constexpr uint16_t RECORDS_PER_READ = 16;
+  Record records[RECORDS_PER_READ];
+  for (uint16_t first = 0; first < index; first += RECORDS_PER_READ) {
+    const uint16_t recordCount = std::min<uint16_t>(RECORDS_PER_READ, static_cast<uint16_t>(index - first));
+    if (!readRecords(first, recordCount, records)) return false;
+    for (uint16_t i = 0; i < recordCount; i++) {
+      if (records[i].contentKey == contentKey) return true;
+    }
+  }
+  return false;
+}
+
 bool Epub::findContentOpfFile(std::string* contentOpfFile, ZipFile* sharedZip) const {
   const auto containerPath = "META-INF/container.xml";
   size_t containerSize;
@@ -91,6 +184,7 @@ bool Epub::parseContentOpf(BookMetadataCache::BookMetadata& bookMetadata, const 
     LOG_ERR("EBP", "Could not setup content.opf parser");
     return false;
   }
+  opfParser.cssFileList = cssFileList.get();
 
   const bool read = sharedZip ? sharedZip->readFileToStream(contentOpfFilePath.c_str(), opfParser, 1024, metadataOnly)
                               : readItemContentsToStream(contentOpfFilePath, opfParser, 1024, metadataOnly);
@@ -167,10 +261,6 @@ bool Epub::parseContentOpf(BookMetadataCache::BookMetadata& bookMetadata, const 
     tocNavItem = opfParser.tocNavPath;
   }
 
-  if (!opfParser.cssFiles.empty()) {
-    cssFiles = opfParser.cssFiles;
-  }
-
   LOG_DBG("EBP", "Successfully parsed content.opf");
   return true;
 }
@@ -245,6 +335,7 @@ bool Epub::parseTocNavFile() const {
 }
 
 void Epub::discoverCssFilesFromZip() {
+  if (!cssFileList) return;
   const std::string& opfDir = contentBasePath;
   ZipFile zf(filepath);
 
@@ -257,12 +348,12 @@ void Epub::discoverCssFilesFromZip() {
           return;
         }
 
-        if (std::find(cssFiles.begin(), cssFiles.end(), filePath) != cssFiles.end()) {
+        if (cssFileList->indexOf(filePath) >= 0) {
           return;
         }
 
         LOG_DBG("EBP", "Discovered CSS file via ZIP enumeration: %.*s", (int)filePath.size(), filePath.data());
-        cssFiles.push_back(std::string{filePath});
+        cssFileList->append(filePath);
       })) {
     LOG_ERR("EBP", "Failed to enumerate ZIP file paths for CSS discovery");
   }
@@ -275,11 +366,12 @@ CssParser::ParseResult Epub::parseCssFiles(const CssParser::CacheStatus existing
   // Minimum heap required before attempting CSS parsing
   constexpr size_t MIN_HEAP_FOR_CSS_PARSING = 64 * 1024;  // 64KB
 
-  if (cssFiles.empty()) {
+  const uint16_t cssFileCount = cssFileList ? cssFileList->count() : 0;
+  if (cssFileCount == 0) {
     LOG_DBG("EBP", "No CSS files to parse, but CssParser created for inline styles");
   }
 
-  LOG_DBG("EBP", "CSS files to parse: %zu", cssFiles.size());
+  LOG_DBG("EBP", "CSS files to parse: %u", static_cast<unsigned>(cssFileCount));
 
   const bool hasPartialCache = existingCacheStatus == CssParser::CacheStatus::Partial;
   cssParser->clear();
@@ -287,64 +379,37 @@ CssParser::ParseResult Epub::parseCssFiles(const CssParser::CacheStatus existing
   // Some converters emit one byte-identical stylesheet per chapter (100+ .css
   // entries), and each parse costs a zip locate plus an SD extract round-trip.
   // Match each normalized CSS path to its central-directory (CRC32,
-  // compressed size) without throwing container allocations, then parse only
-  // the first of each identical pair. If scratch allocation fails, parsing all
-  // stylesheets is slower but remains correct.
-  struct CssDedupEntry {
-    uint64_t pathHash = 0;
-    uint64_t contentKey = 0;
-    size_t cssIndex = 0;
-  };
-  std::unique_ptr<CssDedupEntry[]> dedupEntries;
-  if (cssFiles.size() > 1) {
-    dedupEntries = makeUniqueNoThrow<CssDedupEntry[]>(cssFiles.size());
-  }
-  if (dedupEntries) {
-    for (size_t i = 0; i < cssFiles.size(); i++) {
-      dedupEntries[i].pathHash = ZipFile::fnvHash64(cssFiles[i].data(), cssFiles[i].size());
-      dedupEntries[i].cssIndex = i;
-    }
-    std::sort(dedupEntries.get(), dedupEntries.get() + cssFiles.size(),
-              [](const CssDedupEntry& lhs, const CssDedupEntry& rhs) { return lhs.pathHash < rhs.pathHash; });
-
+  // compressed size), then parse only the first of each identical pair. A
+  // stylesheet whose key could not be recorded is parsed: slower but correct.
+  if (cssFileCount > 1) {
     ZipFile(filepath).enumerateFileEntries([&](std::string_view entryPath, uint32_t crc32, uint32_t compressedSize) {
       if (!FsHelpers::hasCssExtension(entryPath)) {
         return;
       }
 
-      const uint64_t pathHash = ZipFile::fnvHash64(entryPath.data(), entryPath.size());
-      auto* match = std::lower_bound(
-          dedupEntries.get(), dedupEntries.get() + cssFiles.size(), pathHash,
-          [](const CssDedupEntry& candidate, const uint64_t hash) { return candidate.pathHash < hash; });
-      for (const auto* end = dedupEntries.get() + cssFiles.size(); match != end && match->pathHash == pathHash;
-           match++) {
-        if (entryPath == cssFiles[match->cssIndex]) {
-          match->contentKey = (static_cast<uint64_t>(crc32) << 32) | compressedSize;
-          break;
-        }
+      const int cssIndex = cssFileList->indexOf(entryPath);
+      if (cssIndex >= 0) {
+        cssFileList->setContentKey(static_cast<uint16_t>(cssIndex),
+                                   (static_cast<uint64_t>(crc32) << 32) | compressedSize);
       }
     });
-    std::sort(dedupEntries.get(), dedupEntries.get() + cssFiles.size(),
-              [](const CssDedupEntry& lhs, const CssDedupEntry& rhs) { return lhs.cssIndex < rhs.cssIndex; });
-  } else if (cssFiles.size() > 1) {
-    LOG_ERR("EBP", "Insufficient heap for CSS deduplication; parsing every stylesheet");
   }
 
   size_t skippedDuplicates = 0;
   CssParser::ParseResult parseResult = CssParser::ParseResult::Complete;
 
   // No cache yet - parse CSS files
-  for (size_t cssIndex = 0; cssIndex < cssFiles.size(); cssIndex++) {
-    const auto& cssPath = cssFiles[cssIndex];
-    const uint64_t dedupKey = dedupEntries ? dedupEntries[cssIndex].contentKey : 0;
-    if (dedupKey != 0) {
-      const bool seen =
-          std::any_of(dedupEntries.get(), dedupEntries.get() + cssIndex,
-                      [dedupKey](const CssDedupEntry& candidate) { return candidate.contentKey == dedupKey; });
-      if (seen) {
-        skippedDuplicates++;
-        continue;
-      }
+  std::string cssPath;
+  for (uint16_t cssIndex = 0; cssIndex < cssFileCount; cssIndex++) {
+    if (!cssFileList->readPath(cssIndex, cssPath)) {
+      LOG_ERR("EBP", "Could not read the path of CSS file %u", static_cast<unsigned>(cssIndex));
+      parseResult = CssParser::ParseResult::Error;
+      continue;
+    }
+    const uint64_t dedupKey = cssFileList->contentKeyOf(cssIndex);
+    if (dedupKey != 0 && cssFileList->isContentKeyOfEarlierPath(cssIndex, dedupKey)) {
+      skippedDuplicates++;
+      continue;
     }
     LOG_DBG("EBP", "Parsing CSS file: %s", cssPath.c_str());
 
@@ -435,8 +500,8 @@ CssParser::ParseResult Epub::parseCssFiles(const CssParser::CacheStatus existing
     return CssParser::ParseResult::Error;
   }
 
-  LOG_DBG("EBP", "Loaded %zu CSS style rules from %zu files (%zu identical duplicates skipped, %s)",
-          cssParser->ruleCount(), cssFiles.size(), skippedDuplicates,
+  LOG_DBG("EBP", "Loaded %zu CSS style rules from %u files (%zu identical duplicates skipped, %s)",
+          cssParser->ruleCount(), static_cast<unsigned>(cssFileCount), skippedDuplicates,
           parseResult == CssParser::ParseResult::Complete ? "complete" : "partial");
   cssParser->clear();
   return parseResult;
@@ -511,13 +576,15 @@ bool Epub::load(const bool buildIfMissing, const bool skipLoadingCss) {
 
         BookMetadataCache::BookMetadata cachedMetadata = bookMetadataCache->coreMetadata;
         CssParser::ParseResult cssParseResult = CssParser::ParseResult::Error;
-        if (!parseContentOpf(cachedMetadata, /*writeSpineEntries=*/false)) {
+        cssFileList = makeUniqueNoThrow<EpubCssFileList>(cachePath);
+        if (!cssFileList || !parseContentOpf(cachedMetadata, /*writeSpineEntries=*/false)) {
           LOG_ERR("EBP", "Could not parse content.opf from cached bookMetadata for CSS files");
         } else {
           discoverCssFilesFromZip();
           bookMetadataCache.reset();
           cssParseResult = parseCssFiles(cacheStatus);
         }
+        cssFileList.reset();
         bookMetadataCache.reset();
         bookMetadataCache = makeUniqueNoThrow<BookMetadataCache>(cachePath);
         if (!bookMetadataCache || !bookMetadataCache->load()) {
@@ -569,6 +636,9 @@ bool Epub::load(const bool buildIfMissing, const bool skipLoadingCss) {
   if (!bookMetadataCache->beginContentOpfPass()) {
     LOG_ERR("EBP", "Could not begin writing content.opf pass");
     return false;
+  }
+  if (!skipLoadingCss) {
+    cssFileList = makeUniqueNoThrow<EpubCssFileList>(cachePath);
   }
   if (!parseContentOpf(bookMetadata)) {
     LOG_ERR("EBP", "Could not parse content.opf");
@@ -632,13 +702,14 @@ bool Epub::load(const bool buildIfMissing, const bool skipLoadingCss) {
     LOG_DBG("EBP", "Could not cleanup tmp files - ignoring");
   }
 
-  if (!skipLoadingCss) {
+  if (!skipLoadingCss && cssFileList) {
     // Parse CSS before reloading book.bin to leave more heap for CSS rule-table growth.
     bookMetadataCache.reset();
     if (parseCssFiles(cssParser->inspectCache()) != CssParser::ParseResult::Error) {
       Storage.removeDir((cachePath + "/sections").c_str());
     }
   }
+  cssFileList.reset();
 
   // Reload the cache from disk so it's in the correct state
   bookMetadataCache = makeUniqueNoThrow<BookMetadataCache>(cachePath);

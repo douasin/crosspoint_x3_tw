@@ -85,6 +85,18 @@ class UiListActivity : public Activity, protected UiAppHost {
   void syncListViewport(UiScreen& screen, freeink::ui::ListProps& props, int selectionOffset = 0);
   // Move the selection to index and pull the viewport to it.
   void moveSelectionTo(int index);
+  // Set when the selection was moved: the next render shows it with the short waveform, as
+  // little of the screen changes and how clean the change looks matters less than how soon it shows.
+  std::atomic<bool> selectionMovedSinceRender{false};
+  // The ACTION_ROW value of the selected row; a value no row has when the selection is on none.
+  virtual int selectedRowValue() { return activeNav().selected; }
+  // True when moving the selection from one row to another changes nothing on the screen but
+  // those two rows and what drawFooterPartsThatFollowSelection() draws. The render then leaves
+  // the rest of the screen as it is and draws those alone.
+  virtual bool selectionMoveChangesOnlyRows() const { return false; }
+  // Draws anew, on a screen that was not cleared, what of the footer depends on the selection,
+  // clearing its place first.
+  virtual void drawFooterPartsThatFollowSelection() {}
 
   // --- shared state ----------------------------------------------------------
   // Selection + viewport (selected/top/visibleRows/followOnBuild). Access via
@@ -106,4 +118,6 @@ class UiListActivity : public Activity, protected UiAppHost {
 #endif
 
   const bool wantsTouchLongPress;
+  int rowValueAtLastRender = -1;
+  bool drawRowsBetweenSelectionsOnly(int rowValue);
 };

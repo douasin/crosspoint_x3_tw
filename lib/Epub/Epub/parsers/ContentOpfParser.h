@@ -1,4 +1,5 @@
 #pragma once
+#include <FixedRecordCardSorter.h>
 #include <Print.h>
 
 #include <algorithm>
@@ -59,14 +60,19 @@ class ContentOpfParser final : public Print {
   std::string calibreSeries;
   std::optional<float> calibreSeriesIndex;
 
-  // Index for fast idref→href lookup (binary search over .items.bin)
+  // Index for fast idref→href lookup (binary search over .items.bin). The entries are sorted
+  // into a file beside .items.bin, so RAM use is the same for any number of manifest items.
   struct ItemIndexEntry {
     uint32_t idHash;      // FNV-1a hash of itemId
     uint16_t idLen;       // length for collision reduction
     uint32_t fileOffset;  // offset in .items.bin
   };
-  std::deque<ItemIndexEntry> itemIndex;
+  static bool isItemIndexEntryBefore(const void* a, const void* b);
+  std::optional<FixedRecordCardSorter> itemIndexSorter;  // alive while the manifest is read
+  HalFile itemIndexFile;                                 // the sorted entries
+  uint32_t itemIndexCount = 0;
   bool useItemIndex = false;
+  bool readItemIndexEntry(uint32_t position, ItemIndexEntry& entry);
 
   // FNV-1a hash function
   static uint32_t fnvHash(const std::string& s) {
@@ -95,7 +101,7 @@ class ContentOpfParser final : public Print {
   std::string coverItemHref;
   std::string guideCoverPageHref;  // Guide reference with type="cover" or "cover-page" (points to XHTML wrapper)
   std::string textReferenceHref;
-  std::vector<std::string> cssFiles;  // CSS stylesheet paths
+  EpubCssFileList* cssFileList = nullptr;  // receives the CSS stylesheet paths when set
 
   explicit ContentOpfParser(const std::string& cachePath, const std::string& baseContentPath, const size_t xmlSize,
                             BookMetadataCache* cache, const bool metadataOnly = false)

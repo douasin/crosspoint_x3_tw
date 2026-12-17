@@ -58,7 +58,7 @@ class EpubReaderActivity final : public ReaderActivity {
   int idlePrewarmPage = -1;
   int idlePrewarmOffset = 0;
   unsigned long lastRenderCompleteMs = 0;
-  bool bookmarkRemoved = false;
+  StrId bookmarkMessage = StrId::STR_BOOKMARK_ADDED;
   std::vector<BookmarkEntry> cachedBookmarks;
   bool recentsEntryRemoved = false;
   unsigned long bookmarkMessageTime = 0UL;
@@ -156,6 +156,23 @@ class EpubReaderActivity final : public ReaderActivity {
   // Returns true if a repaint was requested (caller should skip idle prewarm for this frame).
   bool backgroundBuildTick();
   void idlePrewarmTick();
+  // The chapter after the one being read is laid out ahead, so that turning into it finds its
+  // pages. It starts once the reader is within NEXT_CHAPTER_PREBUILD_LEAD_PAGES pages of the end of
+  // a chapter that is laid out in full. The page turn that gets there unzips the next chapter's
+  // HTML, while the framebuffer is its to lend; the layout then runs in idle loop frames like a
+  // background build. A turn into the chapter before its layout is done takes the layout over.
+  static constexpr int NEXT_CHAPTER_PREBUILD_LEAD_PAGES = 3;
+  // The next chapter while its layout ahead is wanted or running; null otherwise.
+  std::unique_ptr<Section> nextSection;
+  // What nextSection is laid out by.
+  std::optional<ReaderRenderSpec> nextSectionSpec;
+  // The spine whose layout ahead has been looked at since the current chapter was loaded, whether
+  // it was started or found not to be wanted; -1 for none.
+  int nextChapterPrebuildSpine = -1;
+  // Call with the render lock held, before the page is drawn: lends the framebuffer.
+  void unzipNextChapterAndWantItsPrebuildWhenNearChapterEnd(const ReaderRenderSpec& renderSpec);
+  // One bounded step of the layout ahead. True when it did work this frame.
+  bool nextChapterPrebuildTick();
   bool anyButtonPressed() const;
   // A background build failed in this spine. The error would likely recur, so from then on the
   // spine is built only as far as the reader goes; pages from earlier build steps stay readable.

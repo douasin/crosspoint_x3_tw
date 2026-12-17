@@ -68,6 +68,9 @@ class HalDisplay {
   void displayBufferAsync(RefreshMode mode = RefreshMode::FAST_REFRESH);
   // Block until a pending deferred refresh completes (no-op when none is).
   void waitRefreshComplete();
+  // Fast refreshes run the waveform at `lutData`, in the panel driver's own format, until this is
+  // called with nullptr; a driver that takes none ignores it. `lutData` must stay valid meanwhile.
+  void setFastRefreshWaveform(const unsigned char* lutData) { einkDisplay.setCustomLUT(lutData != nullptr, lutData); }
   // True when displayBufferAsync() genuinely overlaps (panel driver defers);
   // false where it falls back to a blocking refresh.
   bool supportsAsyncRefresh() const;

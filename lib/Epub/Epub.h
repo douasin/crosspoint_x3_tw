@@ -14,6 +14,44 @@
 
 class ZipFile;
 
+// The stylesheet paths of a book while its style rules are built, with the content key of each
+// file. Both are kept in two files in the book's cache directory, so RAM use is the same for
+// any number of stylesheets. The files are created by the first path and removed on destruction.
+class EpubCssFileList {
+ public:
+  explicit EpubCssFileList(const std::string& cachePath);
+  ~EpubCssFileList();
+  EpubCssFileList(const EpubCssFileList&) = delete;
+  EpubCssFileList& operator=(const EpubCssFileList&) = delete;
+
+  uint16_t count() const { return pathCount; }
+  void append(std::string_view path);
+  // Position of the first listed path equal to `path`, or -1.
+  int indexOf(std::string_view path);
+  bool readPath(uint16_t index, std::string& path);
+  // The content key says which stylesheets hold the same bytes; 0 means unknown.
+  void setContentKey(uint16_t index, uint64_t contentKey);
+  uint64_t contentKeyOf(uint16_t index);
+  bool isContentKeyOfEarlierPath(uint16_t index, uint64_t contentKey);
+
+ private:
+  struct Record {
+    uint64_t pathHash;
+    uint64_t contentKey;
+    uint32_t pathOffset;  // in the paths file
+    uint32_t pathLength;
+  };
+  const std::string pathsFilePath;
+  const std::string recordsFilePath;
+  HalFile pathsFile;
+  HalFile recordsFile;
+  uint16_t pathCount = 0;
+  uint32_t pathBytes = 0;
+  bool ioFailed = false;
+
+  bool readRecords(uint16_t first, uint16_t recordCount, Record* records);
+};
+
 class Epub {
  public:
   struct SyncMetadata {
@@ -38,8 +76,8 @@ class Epub {
   std::unique_ptr<BookMetadataCache> bookMetadataCache;
   // CSS parser for styling
   std::unique_ptr<CssParser> cssParser;
-  // CSS files
-  std::vector<std::string> cssFiles;
+  // CSS files; exists only while the style rules are being built
+  std::unique_ptr<EpubCssFileList> cssFileList;
   // Optional encrypted-entry accessor. Entries are decoded in memory and stay
   // encrypted at rest. Null when the accessor is not needed or unavailable.
   std::unique_ptr<freeink::content::ContentDecryptor> decryptor;

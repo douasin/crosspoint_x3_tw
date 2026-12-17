@@ -1,6 +1,7 @@
 #include "BookMetadataCache.h"
 
 #include <BufferedFile.h>
+#include <FixedRecordCardSorter.h>
 #include <Logging.h>
 #include <Serialization.h>
 #include <Utf8.h>
@@ -17,6 +18,8 @@ constexpr uint8_t BOOK_CACHE_VERSION = 10;  // v10: ignore ambiguous guide text 
 constexpr char bookBinFile[] = "/book.bin";
 constexpr char tmpSpineBinFile[] = "/spine.bin.tmp";
 constexpr char tmpTocBinFile[] = "/toc.bin.tmp";
+constexpr char tmpSpineHrefIndexFile[] = "/spine.index.tmp";
+constexpr char tmpSpineHrefIndexRunsFile[] = "/spine.index.runs.tmp";
 // Buffer size for the buildBookBin streams. 3 buffers x 4KB, transient (freed on
 // return); 4KB = 8 SD sectors per transfer, enough to stop the sector-cache thrash.
 constexpr size_t BUILD_IO_BUFFER_SIZE = 4096;
@@ -112,32 +115,30 @@ bool BookMetadataCache::beginTocPass() {
     return false;
   }
 
-  spineHrefIndex.reset();
+  spineHrefIndexCount = 0;
   if (spineCount >= LARGE_SPINE_THRESHOLD) {
-    spineHrefIndex = makeUniqueNoThrow<std::deque<SpineHrefIndexEntry>>();
-    if (!spineHrefIndex) {
-      // createTocEntry then scans the spine file for every TOC entry.
-      LOG_ERR("BMC", "Failed to allocate %u B spine href index; scanning %d spine items per TOC entry",
-              static_cast<unsigned>(sizeof(std::deque<SpineHrefIndexEntry>)), spineCount);
-    }
-  }
-  if (spineHrefIndex) {
-    spineHrefIndex->resize(spineCount);
+    FixedRecordCardSorter sorter(sizeof(SpineHrefIndexEntry), isSpineHrefIndexEntryBefore,
+                                 cachePath + tmpSpineHrefIndexRunsFile);
+    bool sorted = sorter.isReady();
     spineFile.seek(0);
-    for (int i = 0; i < spineCount; i++) {
+    for (int i = 0; sorted && i < spineCount; i++) {
       auto entry = readSpineEntry(spineFile);
-      SpineHrefIndexEntry idx;
+      SpineHrefIndexEntry idx = {};
       idx.hrefHash = fnvHash64(entry.href);
       idx.hrefLen = static_cast<uint16_t>(entry.href.size());
       idx.spineIndex = static_cast<int16_t>(i);
-      (*spineHrefIndex)[i] = idx;
+      sorted = sorter.addRecordAndWriteRunWhenFull(&idx);
     }
-    std::sort(spineHrefIndex->begin(), spineHrefIndex->end(),
-              [](const SpineHrefIndexEntry& a, const SpineHrefIndexEntry& b) {
-                return a.hrefHash < b.hrefHash || (a.hrefHash == b.hrefHash && a.hrefLen < b.hrefLen);
-              });
+    sorted = sorted && Storage.openFileForWrite("BMC", cachePath + tmpSpineHrefIndexFile, spineHrefIndexFile) &&
+             sorter.writeSortedRecordsAndRemoveRunFile(spineHrefIndexFile);
     spineFile.seek(0);
-    LOG_DBG("BMC", "Using fast index for %d spine items", spineCount);
+    if (sorted) {
+      spineHrefIndexCount = spineCount;
+      LOG_DBG("BMC", "Using fast index for %d spine items", spineCount);
+    } else {
+      // createTocEntry then scans the spine file for every TOC entry.
+      LOG_ERR("BMC", "No spine href index; scanning %d spine items per TOC entry", spineCount);
+    }
   }
 
   // Wrapper OOM is fine: createTocEntry falls back to unbuffered writes.
@@ -155,9 +156,53 @@ bool BookMetadataCache::endTocPass() {
   tocFile.close();
   spineFile.close();
 
-  spineHrefIndex.reset();
+  spineHrefIndexCount = 0;
+  if (spineHrefIndexFile) {
+    spineHrefIndexFile.close();
+  }
+  const auto spineHrefIndexPath = cachePath + tmpSpineHrefIndexFile;
+  if (Storage.exists(spineHrefIndexPath.c_str())) {
+    Storage.remove(spineHrefIndexPath.c_str());
+  }
 
   return flushed;
+}
+
+bool BookMetadataCache::isSpineHrefIndexEntryBefore(const void* a, const void* b) {
+  const auto* first = static_cast<const SpineHrefIndexEntry*>(a);
+  const auto* second = static_cast<const SpineHrefIndexEntry*>(b);
+  return first->hrefHash < second->hrefHash || (first->hrefHash == second->hrefHash && first->hrefLen < second->hrefLen);
+}
+
+bool BookMetadataCache::findSpineIndexInHrefIndexFile(const std::string& href, int16_t& spineIndex) {
+  SpineHrefIndexEntry target = {};
+  target.hrefHash = fnvHash64(href);
+  target.hrefLen = static_cast<uint16_t>(href.size());
+
+  // The first entry that does not sort before the target, by halving the sorted file.
+  SpineHrefIndexEntry entry;
+  uint32_t low = 0;
+  uint32_t high = spineHrefIndexCount;
+  while (low <= high) {
+    // After the halving ends (low == high) one more read fetches the entry found.
+    const uint32_t position = low < high ? low + (high - low) / 2 : low;
+    if (position == spineHrefIndexCount) return true;
+    if (!spineHrefIndexFile.seek(position * sizeof(entry)) ||
+        spineHrefIndexFile.read(&entry, sizeof(entry)) != static_cast<int>(sizeof(entry))) {
+      spineHrefIndexCount = 0;
+      return false;
+    }
+    if (low == high) break;
+    if (isSpineHrefIndexEntryBefore(&entry, &target)) {
+      low = position + 1;
+    } else {
+      high = position;
+    }
+  }
+  if (entry.hrefHash == target.hrefHash && entry.hrefLen == target.hrefLen) {
+    spineIndex = entry.spineIndex;
+  }
+  return true;
 }
 
 bool BookMetadataCache::endWrite() {
@@ -240,21 +285,8 @@ bool BookMetadataCache::buildBookBin(const std::string& epubPath, const BookMeta
   // LUTs complete
   // Loop through spines from spine file matching up TOC indexes, calculating cumulative size and writing to book.bin
 
-  // Build spineIndex->tocIndex mapping in one pass (O(n) instead of O(n*m))
-  std::deque<int16_t> spineToTocIndex(spineCount, -1);
-  tocIn.seek(0);
-  for (int j = 0; j < tocCount; j++) {
-    auto tocEntry = readTocEntryFrom(tocIn);
-    if (tocEntry.spineIndex >= 0 && tocEntry.spineIndex < spineCount) {
-      if (spineToTocIndex[tocEntry.spineIndex] == -1) {
-        spineToTocIndex[tocEntry.spineIndex] = static_cast<int16_t>(j);
-      }
-    }
-  }
-
   const bool isZip = !FsHelpers::hasTxtExtension(epubPath) && !FsHelpers::hasMarkdownExtension(epubPath);
   ZipFile zip(epubPath);
-  std::optional<std::deque<uint32_t>> spineSizes;
   size_t rawSize = 0;
   if (isZip) {
     // Pre-open zip file to speed up size calculations
@@ -273,16 +305,47 @@ bool BookMetadataCache::buildBookBin(const std::string& epubPath, const BookMeta
     // directory once per chunk and matches against spine targets using hash comparison.
     // This is O(n*log(m)) instead of O(n*m) while avoiding memory exhaustion.
     // See: https://github.com/crosspoint-reader/crosspoint-reader/issues/134
+  } else {
+    HalFile rawFile;
+    if (Storage.openFileForRead("BMC", epubPath, rawFile)) {
+      rawSize = rawFile.size();
+    }
+  }
 
-    if (spineCount >= LARGE_SPINE_THRESHOLD) {
-      LOG_DBG("BMC", "Using batch size lookup for %d spine items", spineCount);
+  // Spine items are written a segment at a time, so the per-item tables below hold one
+  // segment however many items the book has. Targets take 16 B per spine item, which sets
+  // the segment length.
+  constexpr int SEGMENT_ITEMS = 2048;
+  const bool sizesLookedUpInBatches = isZip && spineCount >= LARGE_SPINE_THRESHOLD;
+  if (sizesLookedUpInBatches) {
+    LOG_DBG("BMC", "Using batch size lookup for %d spine items", spineCount);
+  }
+  std::deque<int16_t> segmentTocIndexes;  // first TOC entry of each spine item in the segment
+  std::deque<uint32_t> segmentSizes;
+  std::deque<ZipFile::SizeTarget> targets;
+  int matched = 0;
 
-      std::deque<ZipFile::SizeTarget> targets;
-      spineSizes.emplace(spineCount, 0);
-      int matched = 0;
+  uint32_t cumSize = 0;
+  spineIn.seek(0);
+  int lastSpineTocIndex = -1;
+  for (int segmentFirst = 0; segmentFirst < spineCount; segmentFirst += SEGMENT_ITEMS) {
+    const int segmentCount = std::min<int>(SEGMENT_ITEMS, spineCount - segmentFirst);
+    const uint32_t segmentPosition = spineIn.position();
 
-      spineIn.seek(0);
-      for (int i = 0; i < spineCount; i++) {
+    segmentTocIndexes.assign(segmentCount, -1);
+    tocIn.seek(0);
+    for (int j = 0; j < tocCount; j++) {
+      auto tocEntry = readTocEntryFrom(tocIn);
+      const int indexInSegment = tocEntry.spineIndex - segmentFirst;
+      if (indexInSegment >= 0 && indexInSegment < segmentCount && segmentTocIndexes[indexInSegment] == -1) {
+        segmentTocIndexes[indexInSegment] = static_cast<int16_t>(j);
+      }
+    }
+
+    if (sizesLookedUpInBatches) {
+      segmentSizes.assign(segmentCount, 0);
+      targets.clear();
+      for (int i = 0; i < segmentCount; i++) {
         auto entry = readSpineEntryFrom(spineIn);
         std::string path = FsHelpers::normalisePath(entry.href);
 
@@ -291,55 +354,45 @@ bool BookMetadataCache::buildBookBin(const std::string& epubPath, const BookMeta
         t.len = static_cast<uint16_t>(path.size());
         t.index = static_cast<uint16_t>(i);
         targets.push_back(t);
-        // Targets take 16 B per spine item, so look sizes up 2,048 items at a time.
-        if (targets.size() < 2048 && i + 1 < spineCount) continue;
-
-        std::sort(targets.begin(), targets.end(), [](const ZipFile::SizeTarget& a, const ZipFile::SizeTarget& b) {
-          return a.hash < b.hash || (a.hash == b.hash && a.len < b.len);
-        });
-        matched += zip.fillUncompressedSizes(targets, *spineSizes);
-        targets.clear();
       }
-      LOG_DBG("BMC", "Batch lookup matched %d/%d spine items", matched, spineCount);
+      std::sort(targets.begin(), targets.end(), [](const ZipFile::SizeTarget& a, const ZipFile::SizeTarget& b) {
+        return a.hash < b.hash || (a.hash == b.hash && a.len < b.len);
+      });
+      matched += zip.fillUncompressedSizes(targets, segmentSizes);
+      spineIn.seek(segmentPosition);
     }
-  } else {
-    HalFile rawFile;
-    if (Storage.openFileForRead("BMC", epubPath, rawFile)) {
-      rawSize = rawFile.size();
-    }
-  }
 
-  uint32_t cumSize = 0;
-  spineIn.seek(0);
-  int lastSpineTocIndex = -1;
-  for (int i = 0; i < spineCount; i++) {
-    auto spineEntry = readSpineEntryFrom(spineIn);
-    spineEntry.tocIndex = spineToTocIndex[i];
-    if (spineEntry.tocIndex == -1) {
+    for (int i = 0; i < segmentCount; i++) {
+      auto spineEntry = readSpineEntryFrom(spineIn);
+      spineEntry.tocIndex = segmentTocIndexes[i];
+      if (spineEntry.tocIndex == -1) {
+        if (isZip) {
+          LOG_DBG("BMC", "Warning: Could not find TOC entry for spine item %d: %s, using title from last section",
+                  segmentFirst + i, spineEntry.href.c_str());
+        }
+        spineEntry.tocIndex = lastSpineTocIndex;
+      }
+      lastSpineTocIndex = spineEntry.tocIndex;
+
+      size_t itemSize = rawSize;
       if (isZip) {
-        LOG_DBG("BMC", "Warning: Could not find TOC entry for spine item %d: %s, using title from last section", i,
-                spineEntry.href.c_str());
-      }
-      spineEntry.tocIndex = lastSpineTocIndex;
-    }
-    lastSpineTocIndex = spineEntry.tocIndex;
-
-    size_t itemSize = rawSize;
-    if (isZip) {
-      itemSize = spineSizes ? (*spineSizes)[i] : 0;
-      if (itemSize == 0) {
-        const std::string path = FsHelpers::normalisePath(spineEntry.href);
-        if (!zip.getInflatedFileSize(path.c_str(), &itemSize)) {
-          LOG_ERR("BMC", "Warning: Could not get size for spine item: %s", path.c_str());
+        itemSize = sizesLookedUpInBatches ? segmentSizes[i] : 0;
+        if (itemSize == 0) {
+          const std::string path = FsHelpers::normalisePath(spineEntry.href);
+          if (!zip.getInflatedFileSize(path.c_str(), &itemSize)) {
+            LOG_ERR("BMC", "Warning: Could not get size for spine item: %s", path.c_str());
+          }
         }
       }
-    }
 
-    cumSize += itemSize;
-    spineEntry.cumulativeSize = cumSize;
-    writeSpineEntryTo(bookOut, spineEntry);
+      cumSize += itemSize;
+      spineEntry.cumulativeSize = cumSize;
+      writeSpineEntryTo(bookOut, spineEntry);
+    }
   }
-  spineSizes.reset();
+  if (sizesLookedUpInBatches) {
+    LOG_DBG("BMC", "Batch lookup matched %d/%d spine items", matched, spineCount);
+  }
   if (isZip) zip.close();
 
   // Loop through toc entries from toc file writing to book.bin
@@ -376,6 +429,12 @@ bool BookMetadataCache::cleanupTmpFiles() const {
   const auto tocBinFile = cachePath + tmpTocBinFile;
   if (Storage.exists(tocBinFile.c_str())) {
     Storage.remove(tocBinFile.c_str());
+  }
+  for (const char* indexFile : {tmpSpineHrefIndexFile, tmpSpineHrefIndexRunsFile}) {
+    const auto indexPath = cachePath + indexFile;
+    if (Storage.exists(indexPath.c_str())) {
+      Storage.remove(indexPath.c_str());
+    }
   }
   return true;
 }
@@ -414,25 +473,7 @@ void BookMetadataCache::createTocEntry(const std::string& title, const std::stri
 
   int16_t spineIndex = -1;
 
-  if (spineHrefIndex) {
-    uint64_t targetHash = fnvHash64(href);
-    uint16_t targetLen = static_cast<uint16_t>(href.size());
-
-    auto it =
-        std::lower_bound(spineHrefIndex->begin(), spineHrefIndex->end(), SpineHrefIndexEntry{targetHash, targetLen, 0},
-                         [](const SpineHrefIndexEntry& a, const SpineHrefIndexEntry& b) {
-                           return a.hrefHash < b.hrefHash || (a.hrefHash == b.hrefHash && a.hrefLen < b.hrefLen);
-                         });
-
-    while (it != spineHrefIndex->end() && it->hrefHash == targetHash && it->hrefLen == targetLen) {
-      spineIndex = it->spineIndex;
-      break;
-    }
-
-    if (spineIndex == -1) {
-      LOG_DBG("BMC", "createTocEntry: Could not find spine item for TOC href %s", href.c_str());
-    }
-  } else {
+  if (spineHrefIndexCount == 0 || !findSpineIndexInHrefIndexFile(href, spineIndex)) {
     spineFile.seek(0);
     for (int i = 0; i < spineCount; i++) {
       auto spineEntry = readSpineEntry(spineFile);
@@ -441,9 +482,9 @@ void BookMetadataCache::createTocEntry(const std::string& title, const std::stri
         break;
       }
     }
-    if (spineIndex == -1) {
-      LOG_DBG("BMC", "createTocEntry: Could not find spine item for TOC href %s", href.c_str());
-    }
+  }
+  if (spineIndex == -1) {
+    LOG_DBG("BMC", "createTocEntry: Could not find spine item for TOC href %s", href.c_str());
   }
 
   // Compose the title to NFC at index time so the cache stores precomposed glyphs;

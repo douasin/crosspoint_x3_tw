@@ -15,6 +15,33 @@
 
 namespace fui = freeink::ui;
 
+namespace {
+// The waveform a moved selection is shown with, in the form the UC8279 driver of the X3 takes:
+// five tables, each a LUT register followed by its data. It is the driver's fast waveform with the
+// frame counts of its driving phases cut down, 7 to SELECTION_MOVE_LONG_PHASE_FRAMES and 6 to
+// SELECTION_MOVE_SHORT_PHASE_FRAMES: fewer frames show the change sooner and drive it less far, so
+// black comes out lighter and what was there before shows through more.
+constexpr uint8_t SELECTION_MOVE_LONG_PHASE_FRAMES = 2;
+constexpr uint8_t SELECTION_MOVE_SHORT_PHASE_FRAMES = 2;
+constexpr uint8_t TO_WHITE = 0x80;
+constexpr uint8_t TO_BLACK = 0x40;
+#define SELECTION_MOVE_TABLE(lutRegister, level, secondPhase)                                       \
+  {                                                                                                 \
+    lutRegister, 0x01, static_cast<uint8_t>((level) | SELECTION_MOVE_LONG_PHASE_FRAMES), secondPhase, \
+        static_cast<uint8_t>((level) | SELECTION_MOVE_SHORT_PHASE_FRAMES),                           \
+        static_cast<uint8_t>((level) | SELECTION_MOVE_SHORT_PHASE_FRAMES), 0x01, 0x01, 0x01,         \
+        static_cast<uint8_t>((level) | SELECTION_MOVE_SHORT_PHASE_FRAMES), 0x01, 0x00, 0x00, 0x01    \
+  }
+constexpr uint8_t SELECTION_MOVE_WAVEFORM[5][43] = {
+    SELECTION_MOVE_TABLE(0x20, 0x00, 0x01),
+    SELECTION_MOVE_TABLE(0x21, 0x00, 0x81),
+    SELECTION_MOVE_TABLE(0x22, TO_WHITE, 0x81),
+    SELECTION_MOVE_TABLE(0x23, TO_BLACK, 0x41),
+    SELECTION_MOVE_TABLE(0x24, 0x00, 0x01),
+};
+#undef SELECTION_MOVE_TABLE
+}  // namespace
+
 UiListActivity::UiListActivity(const char* name, GfxRenderer& renderer, MappedInputManager& mappedInput,
                                const bool wantsTouchLongPress)
     : Activity(name, renderer, mappedInput), UiAppHost(renderer), wantsTouchLongPress(wantsTouchLongPress) {}
@@ -163,6 +190,7 @@ void UiListActivity::moveSelectionTo(const int index) {
   closeSwipeDelete();
 #endif
   activeNav().requestSelection(index);
+  selectionMovedSinceRender = true;
   requestUpdate();
 }
 
@@ -246,20 +274,59 @@ void UiListActivity::drawFooter() {
   GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
 }
 
-void UiListActivity::render(RenderLock&&) {
-  renderer.clearScreen();
+// Draws the screen anew only from the row the selection was on at the last render to the row it
+// is on now, both of which that render has to have placed: the band they span is cleared and
+// everything is drawn with the drawing confined to it. False, with the screen to be drawn in
+// full, when either row was not placed or the list moved to keep the selection in view.
+bool UiListActivity::drawRowsBetweenSelectionsOnly(const int rowValue) {
+  // What a selected row draws past its own bounds, at most.
+  constexpr int ROW_MARGIN = 8;
+  fui::Interaction rowBefore;
+  fui::Interaction rowNow;
+  if (rowValue == rowValueAtLastRender ||
+      !app.findPublished(ACTION_ROW, static_cast<int16_t>(rowValueAtLastRender), rowBefore) ||
+      !app.findPublished(ACTION_ROW, static_cast<int16_t>(rowValue), rowNow)) {
+    return false;
+  }
+  const int topBefore = activeNav().top;
+  const int bandTop = std::max(0, std::min<int>(rowBefore.rect.y, rowNow.rect.y) - ROW_MARGIN);
+  const int bandBottom =
+      std::min(renderer.getScreenHeight(), std::max<int>(rowBefore.rect.bottom(), rowNow.rect.bottom()) + ROW_MARGIN);
+  const auto clipBefore = renderer.getClipRect();
+  renderer.setClipRect(0, bandTop, renderer.getScreenWidth(), bandBottom - bandTop);
+  renderer.fillRect(0, bandTop, renderer.getScreenWidth(), bandBottom - bandTop, false);
   drawChrome();
   renderUi();
-  // Wrapped labels grow rows, so fewer rows can fit than the fixed-height
-  // estimate ListNav plans with. list() reports the real layout back
-  // (ListNav::onListRendered); when the selection landed past the drawn rows
-  // the nav advanced the viewport and asked for another build. Bounded: top
-  // strictly advances toward the selection each pass.
-  for (int pass = 0; activeNav().consumeRebuildNeeded() && pass < 8; ++pass) {
+  renderer.setClipRect(clipBefore[0], clipBefore[1], clipBefore[2], clipBefore[3]);
+  return activeNav().top == topBefore && !activeNav().consumeRebuildNeeded();
+}
+
+void UiListActivity::render(RenderLock&&) {
+  const bool selectionMoved = selectionMovedSinceRender.exchange(false);
+  const int rowValue = selectedRowValue();
+  const bool rowsOnlyDrawn = selectionMoved && selectionMoveChangesOnlyRows() && drawRowsBetweenSelectionsOnly(rowValue);
+  rowValueAtLastRender = rowValue;
+  if (!rowsOnlyDrawn) {
     renderer.clearScreen();
     drawChrome();
     renderUi();
+    // Wrapped labels grow rows, so fewer rows can fit than the fixed-height
+    // estimate ListNav plans with. list() reports the real layout back
+    // (ListNav::onListRendered); when the selection landed past the drawn rows
+    // the nav advanced the viewport and asked for another build. Bounded: top
+    // strictly advances toward the selection each pass.
+    for (int pass = 0; activeNav().consumeRebuildNeeded() && pass < 8; ++pass) {
+      renderer.clearScreen();
+      drawChrome();
+      renderUi();
+    }
   }
-  drawFooter();
+  if (rowsOnlyDrawn) {
+    drawFooterPartsThatFollowSelection();
+  } else {
+    drawFooter();
+  }
+  if (selectionMoved) renderer.setFastRefreshWaveform(&SELECTION_MOVE_WAVEFORM[0][0]);
   renderer.displayBuffer(HalDisplay::FAST_REFRESH);
+  if (selectionMoved) renderer.setFastRefreshWaveform(nullptr);
 }

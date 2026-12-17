@@ -1,5 +1,11 @@
 #include "EpdBus.h"
 
+#include <stdint.h>
+// DEBUG panel wait probe, to be removed: how many waits for the panel ran out of time, and how
+// many times the panel never showed busy after a command it is waited for.
+volatile uint32_t debugEpdWaitsTimedOut = 0;
+volatile uint32_t debugEpdWaitsNeverBusy = 0;
+
 #include <BoardConfig.h>
 #include <driver/gpio.h>
 #if defined(ARDUINO) && defined(CONFIG_PM_ENABLE) && CONFIG_PM_ENABLE
@@ -313,7 +319,10 @@ void EpdBus::waitBusy(BusyPolarity p, const char* tag) {
           _busyWaitBeginHook();
         }
       }
-      if (millis() - start > 30000) break;
+      if (millis() - start > 30000) {
+          debugEpdWaitsTimedOut++;  // DEBUG panel wait probe, to be removed
+          break;
+        }
     }
   } else if (p == BusyPolarity::ActiveLow || p == BusyPolarity::ActiveLowReady) {
     // Seeed's SSD2677 driver checks ready HIGH directly (Seeed_GFX2,
@@ -340,7 +349,10 @@ void EpdBus::waitBusy(BusyPolarity p, const char* tag) {
             _busyWaitBeginHook();
           }
         }
-        if (millis() - start > 30000) break;
+        if (millis() - start > 30000) {
+          debugEpdWaitsTimedOut++;  // DEBUG panel wait probe, to be removed
+          break;
+        }
       } while (digitalRead(_pins.busy) == LOW);
     }
   } else if (p == BusyPolarity::UcIdleHigh) {
@@ -376,12 +388,16 @@ void EpdBus::waitBusy(BusyPolarity p, const char* tag) {
             _busyWaitBeginHook();
           }
         }
-        if (millis() - start > 30000) break;
+        if (millis() - start > 30000) {
+          debugEpdWaitsTimedOut++;  // DEBUG panel wait probe, to be removed
+          break;
+        }
       }
     }
   }
 
   if (hookFired && _busyWaitEndHook != nullptr) _busyWaitEndHook();
+  if (p == BusyPolarity::X3TwoPhase && !x3SawLow) debugEpdWaitsNeverBusy++;  // DEBUG panel wait probe, to be removed
   if (p == BusyPolarity::X3TwoPhase && !x3SawLow) return;
 
   if (tag && Serial) {
@@ -464,7 +480,10 @@ void EpdBus::waitRefreshComplete(const char* tag) {
   const bool hook = (_busyWaitBeginHook != nullptr);
   if (hook) _busyWaitBeginHook();
   while (digitalRead(_pins.busy) != doneLevel) {
-    if (xSemaphoreTake(s_epdRefreshDone, pdMS_TO_TICKS(30000)) != pdTRUE) break;
+    if (xSemaphoreTake(s_epdRefreshDone, pdMS_TO_TICKS(30000)) != pdTRUE) {
+      debugEpdWaitsTimedOut++;  // DEBUG panel wait probe, to be removed
+      break;
+    }
   }
   if (hook && _busyWaitEndHook != nullptr) _busyWaitEndHook();
 

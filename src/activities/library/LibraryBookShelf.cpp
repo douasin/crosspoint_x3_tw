@@ -70,6 +70,30 @@ bool isStoredEntryBefore(const void* a, const void* b) {
   return first.fileOrdinal < second.fileOrdinal;
 }
 
+// Where the entries of the recently opened books are kept while they are sorted.
+constexpr char RECENT_ENTRIES_PATH[] = "/.crosspoint/library.shelf.recent.sorted";
+constexpr char RECENT_ENTRIES_RUNS_PATH[] = "/.crosspoint/library.shelf.recent.runs";
+// As many books as the index looks up in one reading.
+constexpr int RECENT_BOOKS_PER_PASS = static_cast<int>(library::LibraryIndexFile::MAX_IDENTITY_LOOKUPS);
+
+// The entry holding a recently opened book: where it sits in the shelf file, and the book's place
+// among the recently opened books.
+struct RecentEntry {
+  uint16_t filePosition;
+  uint16_t rank;
+};
+
+bool isRecentEntryBeforeInShelfFile(const void* a, const void* b) {
+  const auto& first = *static_cast<const RecentEntry*>(a);
+  const auto& second = *static_cast<const RecentEntry*>(b);
+  if (first.filePosition != second.filePosition) return first.filePosition < second.filePosition;
+  return first.rank < second.rank;
+}
+
+bool isRecentEntryMoreRecent(const void* a, const void* b) {
+  return static_cast<const RecentEntry*>(a)->rank < static_cast<const RecentEntry*>(b)->rank;
+}
+
 // A hash (FNV-1a) of every byte of the index file, and its size. False when it could not be read.
 bool readIndexFingerprintAndSize(uint32_t& fingerprint, uint32_t& size) {
   HalFile indexFile;
@@ -100,6 +124,9 @@ void LibraryBookShelf::writeShelfFileWhenIndexChangedAndFindRecentEntries(librar
   index_ = &index;
   entryCount_ = 0;
   recentCount_ = 0;
+  recentFilePositions_.clear();
+  recentRanks_.clear();
+  recentFilePositionsAscending_.clear();
 
   uint32_t indexFingerprint = 0;
   uint32_t indexSize = 0;
@@ -220,56 +247,110 @@ bool LibraryBookShelf::writeShelfFile(const uint32_t indexFingerprint, const uin
 // Finds, for each recently opened book that is in the index, the entry holding it. An entry
 // holding several of them is listed once, at the place of the most recent.
 void LibraryBookShelf::findRecentEntries() {
-  recentCount_ = 0;
-  library::LibraryIndexFile& index = *index_;
-  const auto& recentBooks = RECENT_BOOKS.getBooks();
-  const size_t recentBookCount = std::min(recentBooks.size(), MAX_RECENT_ENTRIES);
-  if (recentBookCount == 0 || entryCount_ == 0) return;
-
-  library::BookIdentity identities[MAX_RECENT_ENTRIES];
-  uint16_t rows[MAX_RECENT_ENTRIES];
-  for (size_t rank = 0; rank < recentBookCount; ++rank) {
-    const std::string& path = recentBooks[rank].path;
-    // Size unknown: every record's path is compared.
-    identities[rank] = library::BookIdentity{library::clixPathHash(path.data(), path.size()), 0};
-    rows[rank] = 0xFFFF;
+  if (!writeRecentEntryLists()) {
+    LOG_ERR("LIB", "book shelf: cannot list the entries of the recent books");
+    recentFilePositions_.clear();
+    recentRanks_.clear();
+    recentFilePositionsAscending_.clear();
   }
-  if (!index.recentRowsFor(identities, recentBookCount, rows)) return;
+  Storage.remove(RECENT_ENTRIES_PATH);
+  recentCount_ = static_cast<uint16_t>(recentFilePositions_.count());
+}
+
+// The recently opened books are taken RECENT_BOOKS_PER_PASS at a time. Their entries are sorted on
+// the card twice: by place in the shelf file, to leave each entry once, and then by how recent.
+bool LibraryBookShelf::writeRecentEntryLists() {
+  recentFilePositions_.clear();
+  recentRanks_.clear();
+  recentFilePositionsAscending_.clear();
+  const int recentBookCount = RECENT_BOOKS.getCount();
+  if (recentBookCount == 0 || entryCount_ == 0) return true;
+
+  HalFile recentEntries;
+  {
+    FixedRecordCardSorter sorter(sizeof(RecentEntry), isRecentEntryBeforeInShelfFile, RECENT_ENTRIES_RUNS_PATH);
+    if (!sorter.isReady()) return false;
+    for (int firstRank = 0; firstRank < recentBookCount; firstRank += RECENT_BOOKS_PER_PASS) {
+      const size_t bookCount = static_cast<size_t>(std::min(RECENT_BOOKS_PER_PASS, recentBookCount - firstRank));
+      if (!addEntriesOfRecentBooksToSorter(firstRank, bookCount, sorter)) return false;
+    }
+    if (!Storage.openFileForWrite("LIB", RECENT_ENTRIES_PATH, recentEntries)) return false;
+    const bool written = sorter.writeSortedRecordsAndRemoveRunFile(recentEntries);
+    if (!recentEntries.close() || !written) return false;
+  }
+
+  FixedRecordCardSorter sorter(sizeof(RecentEntry), isRecentEntryMoreRecent, RECENT_ENTRIES_RUNS_PATH);
+  if (!sorter.isReady() || !Storage.openFileForRead("LIB", RECENT_ENTRIES_PATH, recentEntries)) return false;
+  RecentEntry recentEntry{};
+  uint16_t filePositionAddedLast = 0xFFFF;
+  bool added = true;
+  while (added && recentEntries.read(&recentEntry, sizeof(recentEntry)) == static_cast<int>(sizeof(recentEntry))) {
+    if (recentEntry.filePosition == filePositionAddedLast) continue;
+    filePositionAddedLast = recentEntry.filePosition;
+    added = recentFilePositionsAscending_.append(recentEntry.filePosition) &&
+            sorter.addRecordAndWriteRunWhenFull(&recentEntry);
+  }
+  recentEntries.close();
+  if (!added || !recentFilePositionsAscending_.finishAppending()) return false;
+
+  Storage.remove(RECENT_ENTRIES_PATH);
+  if (!Storage.openFileForWrite("LIB", RECENT_ENTRIES_PATH, recentEntries)) return false;
+  const bool written = sorter.writeSortedRecordsAndRemoveRunFile(recentEntries);
+  if (!recentEntries.close() || !written || !Storage.openFileForRead("LIB", RECENT_ENTRIES_PATH, recentEntries)) {
+    return false;
+  }
+  while (added && recentEntries.read(&recentEntry, sizeof(recentEntry)) == static_cast<int>(sizeof(recentEntry))) {
+    added = recentFilePositions_.append(recentEntry.filePosition) && recentRanks_.append(recentEntry.rank);
+  }
+  recentEntries.close();
+  return added && recentFilePositions_.finishAppending() && recentRanks_.finishAppending();
+}
+
+// Finds the entries of the `bookCount` recently opened books from `firstRank` on, and gives the
+// sorter each that was found.
+bool LibraryBookShelf::addEntriesOfRecentBooksToSorter(const int firstRank, const size_t bookCount,
+                                                       FixedRecordCardSorter& sorter) {
+  library::LibraryIndexFile& index = *index_;
+  library::BookIdentity identities[RECENT_BOOKS_PER_PASS];
+  uint16_t rows[RECENT_BOOKS_PER_PASS];
+  RecentBook book;
+  for (size_t i = 0; i < bookCount; ++i) {
+    if (!RECENT_BOOKS.readBookAt(firstRank + static_cast<int>(i), book)) return false;
+    // Size unknown: every record's path is compared.
+    identities[i] = library::BookIdentity{library::clixPathHash(book.path.data(), book.path.size()), 0};
+    rows[i] = 0xFFFF;
+  }
+  if (!index.recentRowsFor(identities, bookCount, rows)) return false;
 
   // The folder and the place in the index of each of those books.
-  uint16_t folderIds[MAX_RECENT_ENTRIES];
-  uint16_t ordinals[MAX_RECENT_ENTRIES];
-  bool inIndex[MAX_RECENT_ENTRIES];
-  uint16_t foundAt[MAX_RECENT_ENTRIES];
-  for (size_t rank = 0; rank < recentBookCount; ++rank) {
+  uint16_t folderIds[RECENT_BOOKS_PER_PASS];
+  uint16_t ordinals[RECENT_BOOKS_PER_PASS];
+  bool inIndex[RECENT_BOOKS_PER_PASS];
+  uint16_t foundAt[RECENT_BOOKS_PER_PASS];
+  for (size_t i = 0; i < bookCount; ++i) {
     library::ClixRecord record{};
-    ordinals[rank] = rows[rank] == 0xFFFF ? 0xFFFF : index.ordinalForRow(library::SortOrder::RecentAsc, rows[rank]);
-    inIndex[rank] = ordinals[rank] != 0xFFFF && index.readRecord(ordinals[rank], record);
-    folderIds[rank] = record.folderId;
-    foundAt[rank] = 0xFFFF;
+    ordinals[i] = rows[i] == 0xFFFF ? 0xFFFF : index.ordinalForRow(library::SortOrder::RecentAsc, rows[i]);
+    inIndex[i] = ordinals[i] != 0xFFFF && index.readRecord(ordinals[i], record);
+    folderIds[i] = record.folderId;
+    foundAt[i] = 0xFFFF;
   }
 
   StoredEntry stored{};
   for (uint16_t filePosition = 0; filePosition < entryCount_; ++filePosition) {
-    if (!readStoredEntry(filePosition, stored)) return;
-    for (size_t rank = 0; rank < recentBookCount; ++rank) {
-      if (!inIndex[rank] || foundAt[rank] != 0xFFFF) continue;
-      const bool holdsIt = stored.fileCount > 1 ? stored.folderId == folderIds[rank] : stored.fileOrdinal == ordinals[rank];
-      if (holdsIt) foundAt[rank] = filePosition;
+    if (!readStoredEntry(filePosition, stored)) return false;
+    for (size_t i = 0; i < bookCount; ++i) {
+      if (!inIndex[i] || foundAt[i] != 0xFFFF) continue;
+      const bool holdsIt = stored.fileCount > 1 ? stored.folderId == folderIds[i] : stored.fileOrdinal == ordinals[i];
+      if (holdsIt) foundAt[i] = filePosition;
     }
   }
 
-  std::string folder;
-  std::string file;
-  for (size_t rank = 0; rank < recentBookCount; ++rank) {
-    if (foundAt[rank] == 0xFFFF) continue;
-    const uint16_t* const listedEnd = recentFilePositions_ + recentCount_;
-    if (std::find(static_cast<const uint16_t*>(recentFilePositions_), listedEnd, foundAt[rank]) != listedEnd) continue;
-    splitPath(recentBooks[rank].path, folder, file);
-    recentFilePositions_[recentCount_] = foundAt[rank];
-    recentFiles_[recentCount_] = withoutExtension(file);
-    recentCount_++;
+  for (size_t i = 0; i < bookCount; ++i) {
+    if (foundAt[i] == 0xFFFF) continue;
+    const RecentEntry recentEntry{foundAt[i], static_cast<uint16_t>(firstRank + static_cast<int>(i))};
+    if (!sorter.addRecordAndWriteRunWhenFull(&recentEntry)) return false;
   }
+  return true;
 }
 
 bool LibraryBookShelf::readStoredEntry(const uint16_t filePosition, StoredEntry& out) {
@@ -280,16 +361,9 @@ bool LibraryBookShelf::readStoredEntry(const uint16_t filePosition, StoredEntry&
 
 // The rows show the recent entries first, then the rest in the shelf file's order, which is by name.
 uint16_t LibraryBookShelf::filePositionOfRow(const int row) const {
-  if (row < recentCount_) return recentFilePositions_[row];
-  uint16_t sortedRecent[MAX_RECENT_ENTRIES];
-  std::copy(recentFilePositions_, recentFilePositions_ + recentCount_, sortedRecent);
-  std::sort(sortedRecent, sortedRecent + recentCount_);
-  // The row counts the entries that are not recent; step over each recent one at or before it.
-  uint16_t filePosition = static_cast<uint16_t>(row - recentCount_);
-  for (uint8_t i = 0; i < recentCount_; ++i) {
-    if (sortedRecent[i] <= filePosition) filePosition++;
-  }
-  return filePosition;
+  if (row < recentCount_) return recentFilePositions_.valueAt(static_cast<uint32_t>(row));
+  // The row counts the entries that are not recent.
+  return static_cast<uint16_t>(recentFilePositionsAscending_.missingNumberAt(static_cast<uint32_t>(row - recentCount_)));
 }
 
 LibraryBookShelf::Entry LibraryBookShelf::entryOf(const StoredEntry& stored) {
@@ -313,8 +387,14 @@ LibraryBookShelf::Entry LibraryBookShelf::entry(const int position) {
   if (position < 0 || position >= entryCount_ || !readStoredEntry(filePositionOfRow(position), stored)) return Entry{};
   Entry entry = entryOf(stored);
   if (position < recentCount_) {
-    entry.recentRank = static_cast<uint8_t>(position);
-    entry.recentFile = recentFiles_[position];
+    entry.recentRank = static_cast<uint16_t>(position);
+    RecentBook book;
+    if (RECENT_BOOKS.readBookAt(recentRanks_.valueAt(static_cast<uint32_t>(position)), book)) {
+      std::string folder;
+      std::string file;
+      splitPath(book.path, folder, file);
+      entry.recentFile = withoutExtension(file);
+    }
   }
   return entry;
 }

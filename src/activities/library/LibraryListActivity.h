@@ -1,5 +1,6 @@
 #pragma once
 
+#include <CardUint16List.h>
 #include <LibraryIndexFile.h>
 
 #include <cstdint>
@@ -64,6 +65,10 @@ class LibraryListActivity final : public UiTabListActivity {
   // The FreeInkUI header owns both the title and search touch target.
   void drawChrome() override {}
   void drawFooter() override;
+  // Only while the rows are those the last build drew: the rows the last render placed are
+  // what the move is drawn over.
+  bool selectionMoveChangesOnlyRows() const override;
+  void drawFooterPartsThatFollowSelection() override;
   // OptionPopup is a self-contained modal: it owns rendering (and the button
   // hints) whenever it is up.
   void render(RenderLock&& lock) override;
@@ -152,12 +157,11 @@ class LibraryListActivity final : public UiTabListActivity {
   int pinnedCount() const;
   // Setting: the Recent tab lists opened books only.
   bool openedOnly() const;
-  const RecentBook* storeBook(int entry) const;
+  bool readStoreBook(int entry, RecentBook& out) const;
   // Re-match the store against the index (chunked scan). Call whenever the
   // index or the store changes.
   void resolvePinned();
-  // Direction-space translation of the matched rows. Call on sort toggles.
-  void refreshOverlap();
+  bool writePinnedRowsAscending();
 
   library::LibraryIndexFile index;
   int activeTabIndex = 0;
@@ -174,21 +178,18 @@ class LibraryListActivity final : public UiTabListActivity {
   bool degraded = false;
 
   // Rows surviving the current query, as positions in the active sort order.
-  // Empty query means no filtering and this owns no allocation, so the ordinary
-  // shelf pays nothing proportional to the library for the feature.
+  // Empty query means no filtering. The list keeps a fixed window in memory and
+  // the rest on the card, so it costs the same for any number of books.
   std::string query;
   // The active query, pre-quoted for the header: headerTitle() returns a
   // stable c_str the render task can hold across a build.
   std::string headerSearchTitle;
-  std::unique_ptr<uint16_t[]> filtered;
+  CardUint16List filtered{"/.crosspoint/library.matches"};
   uint16_t filteredCount = 0;
   bool filterFailed = false;
 
-  // One start row per group. Grouping is only offered for the sorted <=512-book
-  // index, so this fallible allocation is at most 1 KiB and is reused after its
-  // first successful allocation.
-  std::unique_ptr<uint16_t[]> groupStarts;
-  uint16_t groupCapacity = 0;
+  // One start row per group, kept like the search result.
+  CardUint16List groupStarts{"/.crosspoint/library.groups"};
   uint16_t groupCount = 0;
   bool groupsCollapsed = false;
   freeink::ui::ListNav expandedNav;
@@ -202,13 +203,52 @@ class LibraryListActivity final : public UiTabListActivity {
   std::vector<std::string> winAuthors;
   std::vector<std::string> winHeaders;
 
-  // Pinned overlay state: per store entry its RecentAsc row (0xFFFF when the
-  // book is not in the index), and the current-direction rows to skip, sorted
-  // ascending, so unpinned entries map to sort rows with a <=10-step walk.
-  uint16_t pinnedAscRows[RecentBooksStore::MAX_RECENT_BOOKS] = {};
-  uint16_t overlapRows[RecentBooksStore::MAX_RECENT_BOOKS] = {};
-  uint8_t pinnedTotal = 0;
-  uint8_t overlapCount = 0;
+  // Pinned overlay state: how many store entries there are, and the RecentAsc
+  // rows of those that are in the index, sorted ascending and kept on the card,
+  // so unpinned entries map to sort rows by a search through them.
+  CardUint16List pinnedRowsAscending{"/.crosspoint/library.pinned"};
+  int pinnedTotal = 0;
+
+  // --- rows kept near the ones shown ----------------------------------------
+  // What the list shows of one row, read from the card once and kept while the
+  // row is on the page shown, the page before it or the page after it. Moving
+  // within a page then reads nothing; the two other pages are read, and the
+  // shapes of their characters loaded, while no button is being pressed.
+  struct KeptRow {
+    int entry = -1;  // -1: nothing kept here
+    // The row's label; the author, or what a folder's second line says; the
+    // on-card name the icon comes from, empty for a folder.
+    std::string title;
+    std::string detail;
+    std::string file;
+    uint32_t initial = 0;
+    bool folder = false;
+  };
+  static constexpr size_t KEPT_PAGES = 3;
+  // KEPT_PAGES pages of rows, a row sitting at its entry modulo their number, and after them one
+  // page more for the rows at the other end of the list, where stepping past this end lands.
+  std::vector<KeptRow> keptRows;
+  size_t keptRowsNearShown() const { return static_cast<size_t>(keptRowsPerPage) * KEPT_PAGES; }
+  // The view the last build drew the rows of.
+  uint32_t viewBuilt = 0;
+  bool viewBuiltKnown = false;
+  uint32_t viewShown() const;
+  // What the rows were read for: rows read for another view are dropped.
+  uint32_t keptRowsView = 0;
+  int keptRowsTop = 0;
+  int keptRowsPerPage = 0;
+  bool keptRowsShown = false;
+  bool keptRowGlyphsLoaded = false;
+  bool shownRowGlyphsLoaded = false;
+  bool neighbouringRowsKept = false;
+  uint32_t viewOfKeptRows() const;
+  void dropKeptRowsOfOtherViewAndSetShownPage(size_t rowsPerPage, int top);
+  void forgetKeptRows();
+  bool readRow(int entry, KeptRow& row);
+  // The row of `entry`, read now when it is not kept. Null when it could not be read.
+  const KeptRow* keepRowAt(int entry);
+  void loadGlyphsOfKeptRows(bool shownPageOnly);
+  void keepNeighbouringRowsAndLoadTheirGlyphsWhileIdle();
 
   bool lockNextConfirmRelease = false;
   bool lockNextBackRelease = false;

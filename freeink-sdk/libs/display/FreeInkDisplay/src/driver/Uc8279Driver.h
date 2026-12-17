@@ -25,6 +25,8 @@
 // UC8253 X3 — reuses BusyPolarity::X3TwoPhase and the async start/finish split.
 
 
+#include <memory>
+
 #include "PanelDriver.h"
 
 namespace freeink {
@@ -45,6 +47,14 @@ class Uc8279Driver : public PanelDriver {
   bool displayStart(EpdBus& bus, const uint8_t* fb, const uint8_t* prev, RefreshMode mode, bool turnOff) override;
   void displayFinish(EpdBus& bus, const uint8_t* fb) override;
   bool supportsAsyncDisplay() const override { return true; }
+
+  // While enabled, fast refreshes run the waveform bank at `data` in place of the built-in DU
+  // bank: 5 tables of 43 bytes, each the LUT register (0x20-0x24) followed by its 42 data bytes.
+  // `data` must stay valid until disabled.
+  void setCustomLut(EpdBus& bus, bool enabled, const unsigned char* data) override {
+    (void)bus;
+    _customDuBank = enabled ? reinterpret_cast<const uint8_t (*)[43]>(data) : nullptr;
+  }
 
   void requestResync(uint8_t settlePasses) override;
   void skipInitialResync() override;
@@ -123,6 +133,29 @@ class Uc8279Driver : public PanelDriver {
   bool _pendingRefresh = false;
   bool _pendingTurnOff = false;
   bool _pendingUsedGc = false;  // this refresh ran the GC bank (spends the budget)
+  const uint8_t (*_customDuBank)[43] = nullptr;  // see setCustomLut()
+
+  // A fast refresh sends and refreshes only the part of the frame that differs from the frame
+  // last shown: the rows and byte columns that changed, as one window. Which those are is told
+  // from a number kept for every row and every byte column of the frame last shown, since that
+  // frame itself is not kept. Anything else that writes the controller's planes makes the
+  // numbers unknown, and the next refresh then takes the whole frame.
+  std::unique_ptr<uint32_t[]> _rowSignature;
+  std::unique_ptr<uint32_t[]> _columnSignature;
+  bool _signatureKnown = false;
+  // The window of the refresh under way: rows of the frame, and byte columns.
+  uint16_t _windowRowStart = 0;
+  uint16_t _windowRowEnd = 0;
+  uint16_t _windowColumnStart = 0;
+  uint16_t _windowColumnEnd = 0;
+  // Keeps the numbers of `fb`, and sets the window to the part of `fb` that differs from the
+  // frame the numbers were of. False when those were unknown, or nothing differs: the window is
+  // then the whole frame. `nothingDiffers` tells the two apart.
+  bool keepSignatureAndSetWindowToChangedPart(const uint8_t* fb, bool& nothingDiffers);
+  void setWindowToWholeFrame();
+  // PTL for the window, and the window's part of `plane` into a RAM plane.
+  void sendWindow(EpdBus& bus);
+  void sendWindowOfPlane(EpdBus& bus, uint8_t ramCmd, const uint8_t* plane);
 };
 
 PanelDriver& uc8279Driver();

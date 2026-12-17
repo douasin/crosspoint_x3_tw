@@ -477,8 +477,16 @@ void SettingsActivity::toggleSelectedSetting() {
         RenderLock lock;
         GUI.drawPopup(renderer, tr(STR_LIBRARY_REBUILDING));
         library::BuildStats stats;
-        const bool ok = library::buildLibraryIndex("/", stats, SETTINGS.libraryUseMetadata != 0);
+        bool ok = false;
+        {
+          // Reading a new book's title unpacks parts of the book, which takes over 40 KB. Nothing
+          // is drawn during the build, so the frame buffer's memory is lent for it.
+          GfxRenderer::FrameBufferLoan loan(renderer);
+          ok = library::buildLibraryIndex("/", stats, SETTINGS.libraryUseMetadata != 0);
+        }
         if (!ok) LOG_ERR("SET", "library index build failed");
+        // The lent frame buffer no longer holds the settings screen.
+        renderer.clearScreen();
         GUI.drawPopup(renderer, ok ? tr(STR_LIBRARY_REBUILD_DONE) : tr(STR_LIBRARY_REBUILD_FAILED));
         delay(1000);
         requestUpdate();

@@ -79,9 +79,16 @@ void ActivityManager::renderTaskTrampoline(void* param) {
   self->renderTaskLoop();
 }
 
+extern volatile uint32_t stallProbeRenderStartMs;  // DEBUG stall probe
+extern TaskHandle_t stallProbeRenderTask;          // DEBUG stall probe
+extern volatile uint32_t stallProbePressesSinceRender;  // DEBUG stall probe
+
 void ActivityManager::renderTaskLoop() {
+  stallProbeRenderTask = xTaskGetCurrentTaskHandle();  // DEBUG stall probe
   while (true) {
     ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    // DEBUG stall probe: from the moment a render is asked for, so that waiting for the lock counts too.
+    stallProbeRenderStartMs = millis() | 1;
     // Acquire the lock before reading currentActivity to avoid a TOCTOU race
     // where the main task deletes the activity between the null-check and render().
     RenderLock lock;
@@ -94,6 +101,8 @@ void ActivityManager::renderTaskLoop() {
       currentActivity->render(std::move(lock));
       paintedVisit.store(renderingVisit, std::memory_order_release);
     }
+    stallProbeRenderStartMs = 0;         // DEBUG stall probe
+    stallProbePressesSinceRender = 0;    // DEBUG stall probe
     // Notify any task blocked in requestUpdateAndWait() that the render is done.
     TaskHandle_t waiter = nullptr;
     taskENTER_CRITICAL(&activityManagerSpinlock);

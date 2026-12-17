@@ -17,6 +17,8 @@ constexpr char MEDIA_TYPE_NCX[] = "application/x-dtbncx+xml";
 constexpr char MEDIA_TYPE_CSS[] = "text/css";
 constexpr char MEDIA_TYPE_IMAGE_PREFIX[] = "image/";
 constexpr char itemCacheFile[] = "/.items.bin";
+constexpr char itemIndexFileName[] = "/.items.index";
+constexpr char itemIndexRunFileName[] = "/.items.index.runs";
 
 bool startsWithImageMediaType(const std::string& mediaType) {
   constexpr size_t prefixLen = sizeof(MEDIA_TYPE_IMAGE_PREFIX) - 1;
@@ -136,6 +138,25 @@ ContentOpfParser::~ContentOpfParser() {
   if (Storage.exists(itemCachePath.c_str())) {
     Storage.remove(itemCachePath.c_str());
   }
+  itemIndexSorter.reset();  // removes its run file
+  if (itemIndexFile) {
+    itemIndexFile.close();
+  }
+  const auto itemIndexPath = cachePath + itemIndexFileName;
+  if (Storage.exists(itemIndexPath.c_str())) {
+    Storage.remove(itemIndexPath.c_str());
+  }
+}
+
+bool ContentOpfParser::isItemIndexEntryBefore(const void* a, const void* b) {
+  const auto* first = static_cast<const ItemIndexEntry*>(a);
+  const auto* second = static_cast<const ItemIndexEntry*>(b);
+  return first->idHash < second->idHash || (first->idHash == second->idHash && first->idLen < second->idLen);
+}
+
+bool ContentOpfParser::readItemIndexEntry(const uint32_t position, ItemIndexEntry& entry) {
+  return itemIndexFile.seek(position * sizeof(ItemIndexEntry)) &&
+         itemIndexFile.read(&entry, sizeof(entry)) == static_cast<int>(sizeof(entry));
 }
 
 size_t ContentOpfParser::write(const uint8_t data) { return write(&data, 1); }
@@ -237,6 +258,11 @@ void XMLCALL ContentOpfParser::startElement(void* userData, const XML_Char* name
     if (self->cache && !Storage.openFileForWrite("COF", self->cachePath + itemCacheFile, self->tempItemStore)) {
       LOG_ERR("COF", "Couldn't open temp items file for writing. This is probably going to be a fatal error.");
     }
+    if (self->tempItemStore) {
+      self->itemIndexSorter.emplace(sizeof(ItemIndexEntry), isItemIndexEntryBefore,
+                                    self->cachePath + itemIndexRunFileName);
+      if (!self->itemIndexSorter->isReady()) self->itemIndexSorter.reset();
+    }
     return;
   }
 
@@ -249,13 +275,18 @@ void XMLCALL ContentOpfParser::startElement(void* userData, const XML_Char* name
     // Sort the (unconditionally-built) item index so every idref lookup uses binary
     // search. Without this, small/medium manifests fell back to an O(spine × manifest)
     // linear rescan of .items.bin per itemref (up to ~200ms/item at large scale).
-    if (!self->itemIndex.empty()) {
-      std::sort(self->itemIndex.begin(), self->itemIndex.end(), [](const ItemIndexEntry& a, const ItemIndexEntry& b) {
-        return a.idHash < b.idHash || (a.idHash == b.idHash && a.idLen < b.idLen);
-      });
-      self->useItemIndex = true;
-      LOG_DBG("COF", "Using fast index for %zu manifest items", self->itemIndex.size());
+    if (self->itemIndexSorter && self->itemIndexSorter->recordCount() > 0) {
+      self->itemIndexCount = self->itemIndexSorter->recordCount();
+      self->useItemIndex =
+          Storage.openFileForWrite("COF", self->cachePath + itemIndexFileName, self->itemIndexFile) &&
+          self->itemIndexSorter->writeSortedRecordsAndRemoveRunFile(self->itemIndexFile);
+      if (self->useItemIndex) {
+        LOG_DBG("COF", "Using fast index for %u manifest items", static_cast<unsigned>(self->itemIndexCount));
+      } else {
+        LOG_ERR("COF", "Couldn't write the item index; items are looked up by scanning");
+      }
     }
+    self->itemIndexSorter.reset();
     return;
   }
 
@@ -326,12 +357,13 @@ void XMLCALL ContentOpfParser::startElement(void* userData, const XML_Char* name
     }
 
     // Record index entry for fast lookup later
-    if (self->tempItemStore) {
-      ItemIndexEntry entry;
+    if (self->itemIndexSorter) {
+      ItemIndexEntry entry = {};
       entry.idHash = fnvHash(itemId);
       entry.idLen = static_cast<uint16_t>(itemId.size());
       entry.fileOffset = static_cast<uint32_t>(self->tempItemStore.position());
-      self->itemIndex.push_back(entry);
+      // Too many items for the sorter, or the card failed: no index, items are looked up by scanning.
+      if (!self->itemIndexSorter->addRecordAndWriteRunWhenFull(&entry)) self->itemIndexSorter.reset();
     }
 
     if (self->tempItemStore) {
@@ -359,8 +391,8 @@ void XMLCALL ContentOpfParser::startElement(void* userData, const XML_Char* name
     }
 
     // Collect CSS files
-    if (mediaType == MEDIA_TYPE_CSS) {
-      self->cssFiles.push_back(href);
+    if (mediaType == MEDIA_TYPE_CSS && self->cssFileList) {
+      self->cssFileList->append(href);
     }
 
     // EPUB 3: Check for nav document (properties contains "nav")
@@ -397,15 +429,27 @@ void XMLCALL ContentOpfParser::startElement(void* userData, const XML_Char* name
             uint32_t targetHash = fnvHash(idref);
             uint16_t targetLen = static_cast<uint16_t>(idref.size());
 
-            auto it = std::lower_bound(self->itemIndex.begin(), self->itemIndex.end(),
-                                       ItemIndexEntry{targetHash, targetLen, 0},
-                                       [](const ItemIndexEntry& a, const ItemIndexEntry& b) {
-                                         return a.idHash < b.idHash || (a.idHash == b.idHash && a.idLen < b.idLen);
-                                       });
+            // The first entry that does not sort before the target, by halving the sorted file.
+            const ItemIndexEntry target = {targetHash, targetLen, 0};
+            ItemIndexEntry entry;
+            uint32_t low = 0;
+            uint32_t high = self->itemIndexCount;
+            bool indexReadable = true;
+            while (indexReadable && low < high) {
+              const uint32_t middle = low + (high - low) / 2;
+              indexReadable = self->readItemIndexEntry(middle, entry);
+              if (!indexReadable) break;
+              if (isItemIndexEntryBefore(&entry, &target)) {
+                low = middle + 1;
+              } else {
+                high = middle;
+              }
+            }
 
             // Check for match (may need to check a few due to hash collisions)
-            while (it != self->itemIndex.end() && it->idHash == targetHash) {
-              self->tempItemStore.seek(it->fileOffset);
+            for (uint32_t position = low; indexReadable && position < self->itemIndexCount; position++) {
+              if (!self->readItemIndexEntry(position, entry) || entry.idHash != targetHash) break;
+              self->tempItemStore.seek(entry.fileOffset);
               std::string itemId;
               serialization::readString(self->tempItemStore, itemId);
               if (itemId == idref) {
@@ -413,11 +457,12 @@ void XMLCALL ContentOpfParser::startElement(void* userData, const XML_Char* name
                 found = true;
                 break;
               }
-              ++it;
             }
-          } else {
-            // Fallback linear scan, only reached when the index is empty (no manifest
-            // items). The fast binary-search path above is used for all real manifests.
+            if (!indexReadable) self->useItemIndex = false;
+          }
+          if (!self->useItemIndex) {
+            // Fallback linear scan, reached when there is no index: no manifest items, more
+            // of them than the index sorter takes, or the index could not be written or read.
             self->tempItemStore.seek(0);
             std::string itemId;
             while (self->tempItemStore.available()) {

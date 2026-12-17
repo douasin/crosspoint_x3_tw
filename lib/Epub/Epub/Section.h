@@ -32,14 +32,33 @@ class Section {
     uint16_t listItemIndex;
     uint32_t visibleTextOffset;
   };
+  // The page-offset table of an in-progress build. The newest entries are in RAM and the
+  // earlier ones in a file at `path`, so its RAM use is the same for any number of pages.
+  // The file is created when the first block of entries leaves RAM and removed on destruction.
+  struct BuildPageTable {
+    static constexpr uint16_t RECENT_CAPACITY = 42;
+    std::string path;
+    HalFile file;
+    PageLutEntry recent[RECENT_CAPACITY];
+    uint16_t count = 0;        // entries in total
+    uint16_t storedCount = 0;  // entries in the file; the rest are in `recent`
+    bool ioFailed = false;     // an entry could not be written; the table is incomplete
+
+    ~BuildPageTable();
+    void append(const PageLutEntry& entry);
+    bool readEntries(uint16_t first, uint16_t entryCount, PageLutEntry* entries);
+    bool readEntry(const uint16_t index, PageLutEntry& entry) { return readEntries(index, 1, &entry); }
+    // Valid once an entry has been appended.
+    const PageLutEntry& newest() const { return recent[count - storedCount - 1]; }
+    // The page holding a visible-text offset, by the rule of getPageForVisibleTextOffset.
+    std::optional<uint16_t> findPageForVisibleTextOffset(uint32_t offset, bool preferFirstAtOffset);
+  };
   // Held only while an incremental build is in progress (see startBuild). Carries the
   // live parser plus the strings it references (the parser stores them by reference)
-  // and the in-RAM page-offset table. The table is a deque so it grows in small chunks: a vector
-  // doubling past 1024 pages needs 24 KB contiguous, and a failed allocation aborts. The deque
-  // (like the parser's anchor list) takes one ~0.5 KB node as soon as the build starts.
+  // and the page-offset table.
   struct BuildContext {
     std::unique_ptr<ChapterHtmlSlimParser> parser;
-    std::deque<PageLutEntry> lut;
+    BuildPageTable pages;
     std::string parsePath;
     std::string contentBase;
     std::string imageBasePath;
@@ -58,7 +77,7 @@ class Section {
   };
   std::unique_ptr<BuildContext> build_;
   bool buildComplete_ = false;
-  // Pages laid out by the active build (== build_->lut.size()). Distinct from pageCount,
+  // Pages laid out by the active build (== build_->pages.count). Distinct from pageCount,
   // which is the pages *available to read* and also counts a loaded partial file's pages.
   uint16_t builtPageCount_ = 0;
   // A partial section file (suspended build from a previous session) is loaded at filePath.
@@ -75,11 +94,14 @@ class Section {
   // Builds write here and are swapped over filePath only on commit, so a prior
   // partial/finalized file stays readable while a rebuild is in progress.
   std::string binTmpPath() const { return filePath + ".part"; }
+  std::string buildPageTablePath() const { return filePath + ".pages"; }
+  std::string buildAnchorLogPath() const { return filePath + ".anchors"; }
   std::unique_ptr<Page> loadPageAt(int page) const;
   // Read a page already laid out by the in-progress build (page < build LUT size), from
   // the partially-written tmp .bin without disturbing the build's write cursor.
   std::unique_ptr<Page> loadPageDuringBuild(int page);
   bool openAnchorMap(HalFile& anchorFile, uint16_t& count) const;
+  bool unzipHtmlUnlessCached(bool& reusedHtml, bool& htmlCached);
 
  public:
   uint16_t pageCount = 0;
@@ -136,6 +158,9 @@ class Section {
   // True if this spine's unzipped HTML is already cached, so a build won't pay the (multi-second on a
   // giant spine) zip inflation. Lets the reader skip the indexing popup on a fast reopen/rebuild.
   bool hasHtmlCache() const;
+  // Unzips this spine's HTML into the book's HTML cache, where a later build finds it, unless it is
+  // there already. Needs the memory a zip inflation takes. False when it could not be done.
+  bool unzipHtmlToCacheUnlessCached();
 
   // Look up the page number for an anchor id from the section cache file.
   std::optional<uint16_t> getPageForAnchor(const std::string& anchor) const;
@@ -173,6 +198,6 @@ class Section {
   // False with no build running -- there is nothing left to wait for, so the on-disk
   // cache answers directly.
   bool buildReachedVisibleTextOffset(uint32_t offset) const {
-    return build_ && !build_->lut.empty() && offset <= build_->lut.back().visibleTextOffset;
+    return build_ && build_->pages.count > 0 && offset <= build_->pages.newest().visibleTextOffset;
   }
 };

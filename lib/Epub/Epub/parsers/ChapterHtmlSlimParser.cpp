@@ -40,12 +40,116 @@ constexpr size_t TEXT_BLOCK_SOFT_FLUSH_WORDS = 750;
 // page at font size 14
 constexpr size_t TEXT_BLOCK_SOFT_FLUSH_WORDS_WITH_CSS = 320;
 
-// Hard cap on the number of anchor IDs recorded per chapter. Legitimate navigation
-// anchors (TOC entries, footnotes, cross-references) rarely exceed a few hundred per
-// chapter. A runaway count usually means a converter injected machine-generated IDs on
-// every text fragment (e.g. Kobo KePub spans). The cap prevents unbounded heap growth
-// on resource-constrained devices (~380KB heap). TOC anchors bypass this cap.
-constexpr size_t MAX_ANCHORS_PER_CHAPTER = 1024;
+ChapterAnchorLog::~ChapterAnchorLog() {
+  if (!file) return;
+  // Explicit close() required before remove.
+  file.close();
+  Storage.remove(path.c_str());
+}
+
+void ChapterAnchorLog::writeToFile(const void* bytes, const size_t byteCount) {
+  if (ioFailed) return;
+  if (!file && !Storage.openFileForWrite("EHP", path, file)) {
+    ioFailed = true;
+    return;
+  }
+  if (!file.seek(storedBytes) || file.write(bytes, byteCount) != byteCount) {
+    ioFailed = true;
+    return;
+  }
+  storedBytes += byteCount;
+}
+
+void ChapterAnchorLog::moveBufferToFile() {
+  if (bufferedBytes == 0) return;
+  writeToFile(buffer, bufferedBytes);
+  bufferedBytes = 0;
+}
+
+void ChapterAnchorLog::append(const std::string& id, const uint16_t page) {
+  // The anchor map of a section file counts its entries in 16 bits.
+  if (count == UINT16_MAX) return;
+  const uint16_t idLength = static_cast<uint16_t>(std::min<size_t>(id.size(), UINT16_MAX));
+  const size_t entryBytes = sizeof(idLength) + idLength + sizeof(page);
+  if (bufferedBytes + entryBytes > BUFFER_SIZE) moveBufferToFile();
+  if (entryBytes > BUFFER_SIZE) {
+    writeToFile(&idLength, sizeof(idLength));
+    writeToFile(id.data(), idLength);
+    writeToFile(&page, sizeof(page));
+  } else {
+    memcpy(buffer + bufferedBytes, &idLength, sizeof(idLength));
+    memcpy(buffer + bufferedBytes + sizeof(idLength), id.data(), idLength);
+    memcpy(buffer + bufferedBytes + sizeof(idLength) + idLength, &page, sizeof(page));
+    bufferedBytes = static_cast<uint16_t>(bufferedBytes + entryBytes);
+  }
+  count++;
+}
+
+void ChapterAnchorLog::startReading() {
+  // Once the file exists every entry is read from it; before that they are all in the buffer.
+  if (file) {
+    moveBufferToFile();
+    if (!ioFailed && !file.seek(0)) ioFailed = true;
+  }
+  readOffset = 0;
+  unreadCount = ioFailed ? 0 : count;
+}
+
+bool ChapterAnchorLog::readBytes(void* bytes, const size_t byteCount) {
+  if (file) {
+    if (file.read(bytes, byteCount) != static_cast<int>(byteCount)) return false;
+  } else {
+    memcpy(bytes, buffer + readOffset, byteCount);
+  }
+  readOffset += byteCount;
+  return true;
+}
+
+bool ChapterAnchorLog::readNext(std::string& id, uint16_t& page) {
+  if (unreadCount == 0) return false;
+  uint16_t idLength;
+  if (!readBytes(&idLength, sizeof(idLength))) {
+    ioFailed = true;
+    return false;
+  }
+  id.resize(idLength);
+  if (!readBytes(id.data(), idLength) || !readBytes(&page, sizeof(page))) {
+    ioFailed = true;
+    return false;
+  }
+  unreadCount--;
+  return true;
+}
+
+namespace {
+// Three bit positions in a TocAnchorFilter table for one id.
+void tocAnchorFilterBitsOf(const char* id, uint16_t positions[3]) {
+  uint32_t hash = 2166136261u;  // FNV-1a
+  for (const char* c = id; *c; c++) {
+    hash = (hash ^ static_cast<uint8_t>(*c)) * 16777619u;
+  }
+  positions[0] = hash & 511;
+  positions[1] = (hash >> 9) & 511;
+  positions[2] = (hash >> 18) & 511;
+}
+}  // namespace
+
+void TocAnchorFilter::add(const char* anchor) {
+  uint16_t positions[3];
+  tocAnchorFilterBitsOf(anchor, positions);
+  for (const uint16_t position : positions) {
+    bits[position / 8] |= static_cast<uint8_t>(1 << (position % 8));
+  }
+}
+
+bool TocAnchorFilter::canBeTocAnchor(const char* id) const {
+  uint16_t positions[3];
+  tocAnchorFilterBitsOf(id, positions);
+  for (const uint16_t position : positions) {
+    if (!(bits[position / 8] & (1 << (position % 8)))) return false;
+  }
+  return true;
+}
 
 // Reuse serializable PageLine/PageHorizontalRule elements for a small grid.
 constexpr int16_t TABLE_CELL_HORIZONTAL_PADDING = 4;
@@ -329,13 +433,22 @@ void ChapterHtmlSlimParser::updateEffectiveInlineStyle() {
   }
 }
 
+bool ChapterHtmlSlimParser::isTocAnchor(const char* id) const {
+  // TOC entries without an anchor are in the range too; an empty id must not match them.
+  if (!id[0] || !tocAnchorFilter.canBeTocAnchor(id)) return false;
+  for (int i = tocAnchorFilter.firstTocIndex; i < tocAnchorFilter.endTocIndex; i++) {
+    if (epub->getTocItem(i).anchor == id) return true;
+  }
+  return false;
+}
+
 void ChapterHtmlSlimParser::flushPendingAnchor() {
   if (stopRequested) return;
   if (pendingAnchorId.empty()) return;
 
   // If the pending anchor is a TOC chapter boundary, force a page break after the previous
   // block is flushed so the chapter starts on a fresh page.
-  if (std::find(tocAnchors.begin(), tocAnchors.end(), pendingAnchorId) != tocAnchors.end()) {
+  if (isTocAnchor(pendingAnchorId.c_str())) {
     if (currentPage && !currentPage->elements.empty()) {
       completeCurrentPage();
       if (stopRequested) return;
@@ -343,7 +456,7 @@ void ChapterHtmlSlimParser::flushPendingAnchor() {
   }
 
   // Record deferred anchor after previous block is flushed (and any TOC page break)
-  anchorData.push_back({std::move(pendingAnchorId), static_cast<uint16_t>(completedPageCount)});
+  anchorLog.append(pendingAnchorId, static_cast<uint16_t>(completedPageCount));
   pendingAnchorId.clear();
 }
 
@@ -901,7 +1014,7 @@ void ChapterHtmlSlimParser::emitHorizontalRule(const BlockStyle& blockStyle) {
   currentPageNextY = static_cast<int16_t>(currentPageNextY + ruleThickness + bottomSpacing);
 
   if (!pendingAnchorId.empty()) {
-    anchorData.push_back({std::move(pendingAnchorId), static_cast<uint16_t>(completedPageCount)});
+    anchorLog.append(pendingAnchorId, static_cast<uint16_t>(completedPageCount));
     pendingAnchorId.clear();
   }
 }
@@ -1399,9 +1512,7 @@ void XMLCALL ChapterHtmlSlimParser::startElement(void* userData, const XML_Char*
         // always recorded regardless of element type, since they drive page breaks.
         const char* idValue = atts[i + 1];
         idAttr = idValue;
-        const bool isTocAnchor =
-            std::find(self->tocAnchors.begin(), self->tocAnchors.end(), idValue) != self->tocAnchors.end();
-        if (isTocAnchor || (!isNonNavigableInlineElement(name) && self->anchorData.size() < MAX_ANCHORS_PER_CHAPTER)) {
+        if (!isNonNavigableInlineElement(name) || self->isTocAnchor(idValue)) {
           // Flush a displaced anchor before overwriting. Consecutive non-block elements
           // (e.g. <aside id="fn1">text</aside><aside id="fn2">) with no intervening block
           // never trigger startNewTextBlock, so fn1 gets silently overwritten. That leaves
@@ -3007,7 +3118,7 @@ bool ChapterHtmlSlimParser::finishParse() {
       return false;
     }
     if (!pendingAnchorId.empty()) {
-      anchorData.push_back({std::move(pendingAnchorId), static_cast<uint16_t>(completedPageCount)});
+      anchorLog.append(pendingAnchorId, static_cast<uint16_t>(completedPageCount));
       pendingAnchorId.clear();
     }
     setCurrentPageVisibleOffset(visibleTextOffset);

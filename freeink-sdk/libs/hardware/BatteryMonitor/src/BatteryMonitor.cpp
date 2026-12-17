@@ -165,7 +165,7 @@ bool bq27220WriteParam(const uint8_t addr, const uint16_t address, const uint16_
   delay(10);
   if (!readReg16(addr, BQ27220_MAC_DATA, old) || !readReg16(addr, BQ27220_MAC_DATA_SUM, sum)) return false;
   const uint16_t value = __builtin_bswap16(old);
-  if (address == BQ27220_DM_LEARNED_FCC ? !bq27220TooHigh(value, mah) : value != 3000) return true;
+  if (address == BQ27220_DM_LEARNED_FCC ? !bq27220TooHigh(value, mah) : value == mah) return true;
   bq27220Load.wrote = true;
   sum = (sum & 0xFF00) | static_cast<uint8_t>(sum + (old & 0xFF) + (old >> 8) - (mah & 0xFF) - (mah >> 8));
   // Reading MACDataSum() moves the X3's gauge to the next block: select this one again.
@@ -207,9 +207,11 @@ bool bq27220LoadStep(const uint8_t addr, const uint16_t mah, const unsigned long
       s.wrote = true;  // an earlier load was cut short
       return close();
     }
-    if (dc == mah ? !readReg16(addr, BQ27220_FULL_CHARGE_CAPACITY, fcc) || !bq27220TooHigh(fcc, mah) : dc != 3000) {
+    if (dc == mah && (!readReg16(addr, BQ27220_FULL_CHARGE_CAPACITY, fcc) || !bq27220TooHigh(fcc, mah))) {
       return false;
     }
+    // FullChargeCapacity() too high is only replaced by the data memory value at a reinit.
+    s.wrote = true;
     s.step = security == 3 ? 1 : security == 1 ? 5 : 3;
   }
   if (s.step <= 5) {

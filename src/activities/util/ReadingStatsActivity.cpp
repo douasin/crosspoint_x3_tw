@@ -175,7 +175,12 @@ void ReadingStatsActivity::drawBooks(const int top, const int bottom) const {
   const int pageWidth = renderer.getScreenWidth();
   const int lineHeight = renderer.getLineHeight(UI_10_FONT_ID);
   int y = top;
-  for (const auto& book : stats_.books) {
+  if (stats_.bookListFailed) {
+    renderer.drawText(UI_10_FONT_ID, SIDE_MARGIN, y, tr(STR_READING_STATS_BOOKS_FAILED));
+    return;
+  }
+  for (int i = 0; i < stats_.topBookCount; ++i) {
+    const auto& book = stats_.topBooks[static_cast<size_t>(i)];
     if (y + lineHeight > bottom) break;
     const std::string duration = durationText(book.seconds);
     const int durationWidth = renderer.getTextWidth(UI_10_FONT_ID, duration.c_str());

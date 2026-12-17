@@ -1,9 +1,11 @@
 #pragma once
-#include <ArduinoJson.h>
-#include <PersistableStore.h>
 
+#include <cstddef>
+#include <mutex>
 #include <string>
 #include <vector>
+
+#include "sync/LineListFile.h"
 
 struct RecentBook {
   std::string path;
@@ -15,22 +17,40 @@ struct RecentBook {
   std::string place;
 };
 
-class RecentBooksStore : public PersistableStore<RecentBooksStore> {
- public:
-  static constexpr int MAX_RECENT_BOOKS = 10;
-
+// The books that were opened, most recent first. They are kept in a file on the card, a line a
+// book, and read a line at a time: the list takes the memory of one line however many books it has.
+//
+// A book is one file, except in a folder that says how its places are named (see
+// util/ReadingDisplay.h): there the whole folder is one book, listed with the file opened last.
+class RecentBooksStore {
  private:
-  std::vector<RecentBook> recentBooks;
-
   RecentBooksStore() = default;
   ~RecentBooksStore() = default;
 
-  friend class PersistableStore<RecentBooksStore>;
+  // Keeps the count and the place reading goes on from in step with the file, between tasks.
+  std::mutex mutex;
+  int count = 0;
+  // Where the book last read begins in the file, so that reading the books in order reads the file once.
+  int rankReadLast = 0;
+  size_t offsetReadLast = 0;
+  // Stays open from one reading of a book to the next; closed while the list is written anew.
+  LineReader listReader;
+
+  void makeListFromEarlierList();
+  void takeCountOfListWrittenAnew(int linesWritten);
 
  public:
-  static const char* getFilePath() { return "/.crosspoint/recent.json"; }
-  void toJson(JsonDocument& doc) const;
-  bool fromJson(JsonVariantConst doc);
+  RecentBooksStore(const RecentBooksStore&) = delete;
+  RecentBooksStore& operator=(const RecentBooksStore&) = delete;
+
+  static RecentBooksStore& getInstance() {
+    static RecentBooksStore instance;
+    return instance;
+  }
+
+  // Counts the books of the list. When there is no list yet but the one an earlier version kept,
+  // the list is made from that one first, and that one removed.
+  void makeListFromEarlierListWhenAbsentAndCountBooks();
 
   // Add a book to the recent list (moves to front if already exists)
   void addBook(const std::string& path, const std::string& title, const std::string& author,
@@ -53,15 +73,16 @@ class RecentBooksStore : public PersistableStore<RecentBooksStore> {
   // True if the book's backing file is no longer present on the SD card.
   static bool isMissing(const RecentBook& book);
 
-  // Remove entries whose backing file is no longer on the SD card.
-  // Returns true if any entry was removed. Does not persist — caller decides.
+  // Remove entries whose backing file is no longer on the SD card, and write the list anew when
+  // there were any. Returns true if any entry was removed.
   bool pruneMissing();
 
-  // Get the list of recent books (most recent first)
-  const std::vector<RecentBook>& getBooks() const { return recentBooks; }
+  // The book at `rank`, 0 being the most recent. False when there is none there or the card could
+  // not be read.
+  bool readBookAt(int rank, RecentBook& out);
 
   // Get the count of recent books
-  int getCount() const { return static_cast<int>(recentBooks.size()); }
+  int getCount() const { return count; }
 };
 
 // Helper macro to access recent books store

@@ -1144,6 +1144,19 @@ public:
     return false;
   }
 
+  // The published interaction of `action` with `value`; false when there is none.
+  bool findPublished(ActionId action, int16_t value, Interaction &out) const {
+    const uint8_t slot = published_.load(std::memory_order_acquire);
+    for (size_t i = 0; i < count_[slot]; ++i) {
+      const Interaction &interaction = interactions_[slot][i];
+      if (interaction.action == action && interaction.value == value) {
+        out = interaction;
+        return true;
+      }
+    }
+    return false;
+  }
+
   // Opts a render pass into cross-task double buffering: subsequent
   // clear()/addInteraction()/route()/etc. build into whichever generation is
   // NOT currently published, so a concurrent routePublished()/publishedData()

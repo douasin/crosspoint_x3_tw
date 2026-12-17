@@ -72,13 +72,19 @@ class BookMetadataCache {
   bool fillWindow(int first) const;  // caller holds sizeWindowLock
 
   // Index for fast href→spineIndex lookup. Exists only during a large EPUB's
-  // TOC pass; a bare deque member would hold its first node for every open book.
+  // TOC pass, as a sorted file beside the spine tmp file, so RAM use is the same
+  // for any number of spine items.
   struct SpineHrefIndexEntry {
     uint64_t hrefHash;  // FNV-1a 64-bit hash
     uint16_t hrefLen;   // length for collision reduction
     int16_t spineIndex;
   };
-  std::unique_ptr<std::deque<SpineHrefIndexEntry>> spineHrefIndex;
+  static bool isSpineHrefIndexEntryBefore(const void* a, const void* b);
+  HalFile spineHrefIndexFile;
+  uint32_t spineHrefIndexCount = 0;  // 0 when there is no index
+  // Sets spineIndex to the spine item with this href, or leaves it when there is none.
+  // False when the index could not be read; it is then no longer used.
+  bool findSpineIndexInHrefIndexFile(const std::string& href, int16_t& spineIndex);
 
   static constexpr uint16_t LARGE_SPINE_THRESHOLD = 400;
 

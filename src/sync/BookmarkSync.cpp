@@ -20,7 +20,7 @@ constexpr size_t PAGE_SIZE = 10;
 constexpr size_t MAX_XPATH_LENGTH = 512;  // server limit
 // Bound what a remote list can add: the reader keeps the list in RAM, and the
 // bookmark file must stay under the 50,000 bytes the storage layer reads back.
-constexpr size_t MAX_BOOKMARKS = 128;
+constexpr size_t MAX_BOOKMARKS = BookmarkEntry::MAX_PER_BOOK;
 // Leaves room for every bookmark to receive a full-length name from the server later.
 constexpr size_t MAX_LIST_BYTES = 24 * 1024;
 

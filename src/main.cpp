@@ -23,7 +23,9 @@
 #include <WiFi.h>
 #include <XteinkDetect.h>
 #include <builtinFonts/all.h>
+#include <Preferences.h>  // DEBUG stall probe
 #include <esp_heap_caps.h>
+#include <esp_private/freertos_debug.h>  // DEBUG stall probe
 #include <esp_wifi.h>
 #include <time.h>
 
@@ -582,9 +584,12 @@ static bool holdSleepWhileUsbPowered() {
 }
 #endif
 
+void readBatteryAndStoreLastAliveProbeRecord(bool sleepRequested, bool sleepFromTimeout);  // DEBUG stall probe
+
 // Enter deep sleep mode
 void enterDeepSleep(bool fromTimeout = false) {
   HalPowerManager::Lock powerLock;  // Ensure we are at normal CPU frequency for sleep preparation
+  readBatteryAndStoreLastAliveProbeRecord(true, fromTimeout);  // DEBUG stall probe
   APP_STATE.lastSleepFromReader = activityManager.isReaderActivity();
 
   // Light off first: plugin delivery and Sync On Sleep below can hold the device
@@ -684,6 +689,321 @@ void setupDisplayAndFonts(bool seamless = false) {
   LOG_DBG("MAIN", "Fonts setup");
 }
 
+// DEBUG stall probe, to be removed: finds out where the loop task and the render task stand when
+// either has made no progress for a long time. The record is kept in NVS, so it survives the reset
+// that ends the stall, and is printed at every boot.
+volatile uint32_t stallProbeLoopBeatMs = 0;     // DEBUG: when loop() last began
+volatile uint32_t stallProbeRenderStartMs = 0;  // DEBUG: when the render in progress began; 0 for none
+TaskHandle_t stallProbeRenderTask = nullptr;    // DEBUG
+// DEBUG: button presses since a render last finished, and when the first of them was.
+volatile uint32_t stallProbePressesSinceRender = 0;
+volatile uint32_t stallProbeFirstPressSinceRenderMs = 0;
+// DEBUG: memory that keeps its content through a reset only while the chip stays powered.
+RTC_NOINIT_ATTR uint32_t stallProbeMarkerInKeptMemory;
+RTC_NOINIT_ATTR uint32_t stallProbeRunMsInKeptMemory;
+extern volatile uint32_t debugEpdWaitsTimedOut;   // DEBUG: counted in the SDK's EpdBus.cpp
+extern volatile uint32_t debugEpdWaitsNeverBusy;  // DEBUG: counted in the SDK's EpdBus.cpp
+namespace {
+volatile bool stallProbeInReader = false;
+TaskHandle_t stallProbeLoopTask = nullptr;
+constexpr uint32_t STALL_PROBE_MAGIC = 0x534C5031;
+constexpr int STALL_PROBE_ADDRESSES = 12;
+constexpr uint32_t STALL_PROBE_FIRST_REPORT_MS = 10000;
+constexpr uint32_t STALL_PROBE_SECOND_REPORT_MS = 90000;
+
+struct StallProbeRecord {
+  uint32_t magic;
+  uint32_t count;
+  uint32_t atMs;
+  uint32_t loopAgeMs;
+  uint32_t renderAgeMs;
+  uint32_t freeHeap;
+  uint32_t largestBlock;
+  uint8_t loopState;
+  uint8_t renderState;
+  uint8_t renderLockBusy;
+  uint8_t inReader;
+  uint32_t pressAgeMs;  // since the first press no render has finished after
+  uint32_t presses;     // presses since a render last finished
+  uint32_t loopAddresses[STALL_PROBE_ADDRESSES];
+  uint32_t renderAddresses[STALL_PROBE_ADDRESSES];
+};
+
+bool looksLikeCodeAddress(const uint32_t value) {
+  return (value >= 0x42000000 && value < 0x43000000) || (value >= 0x40380000 && value < 0x40400000);
+}
+
+// The first code addresses on the task's stack: its saved program counter and return address, then
+// the return addresses of the calls above them.
+void collectStallProbeAddresses(const TaskHandle_t task, uint32_t* addresses) {
+  memset(addresses, 0, sizeof(uint32_t) * STALL_PROBE_ADDRESSES);
+  if (!task) return;
+  TaskSnapshot_t snapshot;
+  if (vTaskGetSnapshot(task, &snapshot) != pdTRUE) return;
+  const auto* end = reinterpret_cast<const uint32_t*>(snapshot.pxEndOfStack);
+  int found = 0;
+  for (const auto* word = reinterpret_cast<const uint32_t*>(snapshot.pxTopOfStack);
+       word < end && found < STALL_PROBE_ADDRESSES; ++word) {
+    if (looksLikeCodeAddress(*word)) addresses[found++] = *word;
+  }
+}
+
+// Waits for the panel that ran out of time, counted by the display bus: kept in NVS when the count rises.
+struct PanelWaitProbeRecord {
+  uint32_t magic;
+  uint32_t timesRecorded;
+  uint32_t atMs;
+  uint32_t waitsTimedOutThisBoot;
+  uint32_t waitsNeverBusyThisBoot;
+  uint8_t inReader;
+};
+
+// What the last boots were, newest last: kept in NVS and printed at every boot. The reset button and
+// a power cut both show as a power-on reset; the other fields are there to tell them apart.
+constexpr int BOOTS_KEPT = 16;
+struct BootProbeEntry {
+  uint8_t resetReason;
+  uint8_t lastSessionClosedInOrder;
+  // The marker in memory that keeps its content only while the chip stays powered was still there.
+  uint8_t memoryMarkerKept;
+  // This boot ended in a power-off because the power button was not held.
+  uint8_t endedForUnheldPowerButton;
+  uint16_t batteryMillivolts;
+  uint16_t usbConnected;
+  // How long the run before this boot had lasted; known only when the marker was kept.
+  uint32_t previousRunSeconds;
+  uint16_t batteryPercent;
+  // The last-alive record the run before this boot left, all zero when it left none.
+  uint8_t previousSleepRequested;
+  uint8_t previousSleepFromTimeout;
+  uint16_t previousAliveMillivolts;
+  uint16_t previousAlivePercent;
+  uint32_t previousAliveRunSeconds;
+  uint32_t previousAliveClockSeconds;
+  // Clock at this boot; it may not be set yet this early.
+  uint32_t clockSeconds;
+};
+// Written every LAST_ALIVE_PROBE_PERIOD_SECONDS of a run and when sleep is requested: how long the run
+// has lasted and what the battery reads. The next boot moves it into its own entry.
+constexpr uint32_t LAST_ALIVE_PROBE_PERIOD_SECONDS = 300;
+struct LastAliveProbeRecord {
+  uint32_t magic;
+  uint32_t runSeconds;
+  uint32_t clockSeconds;
+  uint16_t batteryMillivolts;
+  uint16_t batteryPercent;
+  uint8_t sleepRequested;
+  uint8_t sleepFromTimeout;
+};
+struct BootsProbeRecord {
+  uint32_t magic;
+  uint32_t bootCount;
+  BootProbeEntry entries[BOOTS_KEPT];
+};
+
+void stallProbeTask(void*) {
+  uint32_t nextReportAgeMs = STALL_PROBE_FIRST_REPORT_MS;
+  uint32_t panelWaitsTimedOutRecorded = 0;
+  uint32_t nextLastAliveSeconds = LAST_ALIVE_PROBE_PERIOD_SECONDS;
+  for (;;) {
+    vTaskDelay(pdMS_TO_TICKS(1000));
+    const uint32_t now = millis();
+    stallProbeRunMsInKeptMemory = now;
+    if (now / 1000 >= nextLastAliveSeconds) {
+      nextLastAliveSeconds += LAST_ALIVE_PROBE_PERIOD_SECONDS;
+      readBatteryAndStoreLastAliveProbeRecord(false, false);
+    }
+    const uint32_t panelWaitsTimedOut = debugEpdWaitsTimedOut;
+    if (panelWaitsTimedOut != panelWaitsTimedOutRecorded) {
+      panelWaitsTimedOutRecorded = panelWaitsTimedOut;
+      Preferences store;
+      if (store.begin("stallprobe", false)) {
+        PanelWaitProbeRecord previous{};
+        const bool hadRecord = store.getBytes("panel", &previous, sizeof(previous)) == sizeof(previous) &&
+                               previous.magic == STALL_PROBE_MAGIC;
+        PanelWaitProbeRecord record{};
+        record.magic = STALL_PROBE_MAGIC;
+        record.timesRecorded = (hadRecord ? previous.timesRecorded : 0) + 1;
+        record.atMs = now;
+        record.waitsTimedOutThisBoot = panelWaitsTimedOut;
+        record.waitsNeverBusyThisBoot = debugEpdWaitsNeverBusy;
+        record.inReader = stallProbeInReader ? 1 : 0;
+        store.putBytes("panel", &record, sizeof(record));
+        store.end();
+      }
+      LOG_ERR("STALL", "A wait for the panel ran out of time (%lu this boot)", static_cast<unsigned long>(panelWaitsTimedOut));
+    }
+    // A beat or a render begun after `now` was read gives a time below zero: that is no age at all.
+    const int32_t loopAgeSigned = static_cast<int32_t>(now - stallProbeLoopBeatMs);
+    const uint32_t loopAgeMs = loopAgeSigned > 0 ? static_cast<uint32_t>(loopAgeSigned) : 0;
+    const uint32_t renderStartMs = stallProbeRenderStartMs;
+    const int32_t renderAgeSigned = renderStartMs != 0 ? static_cast<int32_t>(now - renderStartMs) : 0;
+    const uint32_t renderAgeMs = renderAgeSigned > 0 ? static_cast<uint32_t>(renderAgeSigned) : 0;
+    // Three presses or more with no render finished since the first of them, for as long as a stall:
+    // the buttons are read and nothing is drawn. Counted as a stall of that length.
+    const uint32_t presses = stallProbePressesSinceRender;
+    const int32_t pressAgeSigned = presses >= 3 ? static_cast<int32_t>(now - stallProbeFirstPressSinceRenderMs) : 0;
+    const uint32_t pressAgeMs = pressAgeSigned > 0 ? static_cast<uint32_t>(pressAgeSigned) : 0;
+    const uint32_t ageMs = std::max({loopAgeMs, renderAgeMs, pressAgeMs});
+    if (ageMs < STALL_PROBE_FIRST_REPORT_MS) {
+      nextReportAgeMs = STALL_PROBE_FIRST_REPORT_MS;
+      continue;
+    }
+    if (ageMs < nextReportAgeMs) continue;
+    const bool firstReportOfStall = nextReportAgeMs == STALL_PROBE_FIRST_REPORT_MS;
+    nextReportAgeMs = firstReportOfStall ? STALL_PROBE_SECOND_REPORT_MS : UINT32_MAX;
+
+    StallProbeRecord record{};
+    record.magic = STALL_PROBE_MAGIC;
+    record.atMs = now;
+    record.loopAgeMs = loopAgeMs;
+    record.renderAgeMs = renderAgeMs;
+    record.pressAgeMs = pressAgeMs;
+    record.presses = presses;
+    record.freeHeap = ESP.getFreeHeap();
+    record.largestBlock = ESP.getMaxAllocHeap();
+    record.loopState = static_cast<uint8_t>(eTaskGetState(stallProbeLoopTask));
+    record.renderState = stallProbeRenderTask ? static_cast<uint8_t>(eTaskGetState(stallProbeRenderTask)) : 0xFF;
+    record.renderLockBusy = RenderLock::peek() ? 1 : 0;
+    record.inReader = stallProbeInReader ? 1 : 0;
+    collectStallProbeAddresses(stallProbeLoopTask, record.loopAddresses);
+    collectStallProbeAddresses(stallProbeRenderTask, record.renderAddresses);
+
+    const char* key = record.inReader ? "reader" : "other";
+    Preferences store;
+    if (store.begin("stallprobe", false)) {
+      StallProbeRecord previous{};
+      const bool hadRecord =
+          store.getBytes(key, &previous, sizeof(previous)) == sizeof(previous) && previous.magic == STALL_PROBE_MAGIC;
+      record.count = (hadRecord ? previous.count : 0) + (firstReportOfStall ? 1 : 0);
+      store.putBytes(key, &record, sizeof(record));
+      store.end();
+    }
+    LOG_ERR("STALL", "No progress: loop %lu ms, render %lu ms (recorded as %s)", static_cast<unsigned long>(loopAgeMs),
+            static_cast<unsigned long>(renderAgeMs), key);
+  }
+}
+
+void markNewestBootOfBootsProbeAsEndedForUnheldPowerButton() {
+  Preferences store;
+  if (!store.begin("stallprobe", false)) return;
+  BootsProbeRecord boots{};
+  if (store.getBytes("boots", &boots, sizeof(boots)) == sizeof(boots) && boots.magic == STALL_PROBE_MAGIC) {
+    boots.entries[BOOTS_KEPT - 1].endedForUnheldPowerButton = 1;
+    store.putBytes("boots", &boots, sizeof(boots));
+  }
+  store.end();
+}
+
+void printStallProbeRecordsAndAddBootToBootsProbeAndStartStallProbe(const bool lastSessionClosedInOrder) {
+  Preferences store;
+  if (store.begin("stallprobe", true)) {
+    for (const char* key : {"reader", "other"}) {
+      StallProbeRecord record{};
+      if (store.getBytes(key, &record, sizeof(record)) != sizeof(record) || record.magic != STALL_PROBE_MAGIC) continue;
+      LOG_INF("STALL", "%s: stalls %lu, last at %lu ms, loop age %lu, render age %lu, free %lu, largest %lu", key,
+              static_cast<unsigned long>(record.count), static_cast<unsigned long>(record.atMs),
+              static_cast<unsigned long>(record.loopAgeMs), static_cast<unsigned long>(record.renderAgeMs),
+              static_cast<unsigned long>(record.freeHeap), static_cast<unsigned long>(record.largestBlock));
+      LOG_INF("STALL", "%s: loop state %u, render state %u, render lock busy %u, %lu presses over %lu ms with no render",
+              key, record.loopState, record.renderState, record.renderLockBusy,
+              static_cast<unsigned long>(record.presses), static_cast<unsigned long>(record.pressAgeMs));
+      for (int i = 0; i < STALL_PROBE_ADDRESSES; i += 4) {
+        LOG_INF("STALL", "%s: loop addresses %08lx %08lx %08lx %08lx", key,
+                static_cast<unsigned long>(record.loopAddresses[i]), static_cast<unsigned long>(record.loopAddresses[i + 1]),
+                static_cast<unsigned long>(record.loopAddresses[i + 2]),
+                static_cast<unsigned long>(record.loopAddresses[i + 3]));
+      }
+      for (int i = 0; i < STALL_PROBE_ADDRESSES; i += 4) {
+        LOG_INF("STALL", "%s: render addresses %08lx %08lx %08lx %08lx", key,
+                static_cast<unsigned long>(record.renderAddresses[i]),
+                static_cast<unsigned long>(record.renderAddresses[i + 1]),
+                static_cast<unsigned long>(record.renderAddresses[i + 2]),
+                static_cast<unsigned long>(record.renderAddresses[i + 3]));
+      }
+    }
+    PanelWaitProbeRecord panel{};
+    if (store.getBytes("panel", &panel, sizeof(panel)) == sizeof(panel) && panel.magic == STALL_PROBE_MAGIC) {
+      LOG_INF("STALL", "panel: recorded %lu times, last at %lu ms, timed out %lu and never busy %lu that boot, in reader %u",
+              static_cast<unsigned long>(panel.timesRecorded), static_cast<unsigned long>(panel.atMs),
+              static_cast<unsigned long>(panel.waitsTimedOutThisBoot),
+              static_cast<unsigned long>(panel.waitsNeverBusyThisBoot), panel.inReader);
+    }
+    store.end();
+  }
+  // This boot joins the ones before it.
+  BootProbeEntry entry{};
+  entry.resetReason = static_cast<uint8_t>(esp_reset_reason());
+  entry.lastSessionClosedInOrder = lastSessionClosedInOrder ? 1 : 0;
+  entry.memoryMarkerKept = stallProbeMarkerInKeptMemory == STALL_PROBE_MAGIC ? 1 : 0;
+  entry.previousRunSeconds = entry.memoryMarkerKept ? stallProbeRunMsInKeptMemory / 1000 : 0;
+  entry.batteryMillivolts = BatteryMonitor().readMillivolts();
+  entry.usbConnected = gpio.isUsbConnected() ? 1 : 0;
+  entry.batteryPercent = BatteryMonitor().readPercentage();
+  entry.clockSeconds = static_cast<uint32_t>(time(nullptr));
+  stallProbeMarkerInKeptMemory = STALL_PROBE_MAGIC;
+  stallProbeRunMsInKeptMemory = 0;
+  if (store.begin("stallprobe", false)) {
+    LastAliveProbeRecord alive{};
+    if (store.getBytes("alive", &alive, sizeof(alive)) == sizeof(alive) && alive.magic == STALL_PROBE_MAGIC) {
+      entry.previousSleepRequested = alive.sleepRequested;
+      entry.previousSleepFromTimeout = alive.sleepFromTimeout;
+      entry.previousAliveMillivolts = alive.batteryMillivolts;
+      entry.previousAlivePercent = alive.batteryPercent;
+      entry.previousAliveRunSeconds = alive.runSeconds;
+      entry.previousAliveClockSeconds = alive.clockSeconds;
+    }
+    store.remove("alive");
+    BootsProbeRecord boots{};
+    if (store.getBytes("boots", &boots, sizeof(boots)) != sizeof(boots) || boots.magic != STALL_PROBE_MAGIC) {
+      boots = BootsProbeRecord{};
+      boots.magic = STALL_PROBE_MAGIC;
+    }
+    memmove(boots.entries, boots.entries + 1, sizeof(BootProbeEntry) * (BOOTS_KEPT - 1));
+    boots.entries[BOOTS_KEPT - 1] = entry;
+    boots.bootCount++;
+    store.putBytes("boots", &boots, sizeof(boots));
+    store.end();
+    LOG_INF("STALL", "boot %lu; the last boots, newest last:", static_cast<unsigned long>(boots.bootCount));
+    for (const BootProbeEntry& kept : boots.entries) {
+      LOG_INF("STALL",
+              "boot: reset %u, session closed %u, memory kept %u, run before %lu s, battery %u mV, usb %u, "
+              "ended unheld %u",
+              kept.resetReason, kept.lastSessionClosedInOrder, kept.memoryMarkerKept,
+              static_cast<unsigned long>(kept.previousRunSeconds), kept.batteryMillivolts, kept.usbConnected,
+              kept.endedForUnheldPowerButton);
+      LOG_INF("STALL",
+              "boot:   percent %u, clock %lu; run before last seen alive at %lu s, clock %lu, %u mV, percent %u, "
+              "sleep requested %u, from timeout %u",
+              kept.batteryPercent, static_cast<unsigned long>(kept.clockSeconds),
+              static_cast<unsigned long>(kept.previousAliveRunSeconds),
+              static_cast<unsigned long>(kept.previousAliveClockSeconds), kept.previousAliveMillivolts,
+              kept.previousAlivePercent, kept.previousSleepRequested, kept.previousSleepFromTimeout);
+    }
+  }
+  stallProbeLoopTask = xTaskGetCurrentTaskHandle();
+  stallProbeLoopBeatMs = millis();
+  xTaskCreate(&stallProbeTask, "StallProbe", 4096, nullptr, 3, nullptr);
+}
+}  // namespace
+
+void readBatteryAndStoreLastAliveProbeRecord(const bool sleepRequested, const bool sleepFromTimeout) {
+  const BatteryMonitor battery;
+  LastAliveProbeRecord alive{};
+  alive.magic = STALL_PROBE_MAGIC;
+  alive.runSeconds = millis() / 1000;
+  alive.clockSeconds = static_cast<uint32_t>(time(nullptr));
+  alive.batteryMillivolts = battery.readMillivolts();
+  alive.batteryPercent = battery.readPercentage();
+  alive.sleepRequested = sleepRequested ? 1 : 0;
+  alive.sleepFromTimeout = sleepFromTimeout ? 1 : 0;
+  Preferences store;
+  if (!store.begin("stallprobe", false)) return;
+  store.putBytes("alive", &alive, sizeof(alive));
+  store.end();
+}
+// End of the DEBUG stall probe.
+
 void setup() {
   BoardConfig::holdPowerRails();
 
@@ -774,12 +1094,14 @@ void setup() {
   }
   // A session that ended without the file system being written back may have left the library
   // index behind what is on the card, or half written: have it rebuilt.
-  if (!Storage.isLastSessionClosedInOrder()) {
+  const bool lastSessionClosedInOrder = Storage.isLastSessionClosedInOrder();  // DEBUG stall probe reads it too
+  if (!lastSessionClosedInOrder) {
     LOG_INF("MAIN", "The last session was not closed in order (reset %d): the library index will be rebuilt",
             static_cast<int>(esp_reset_reason()));
     library::markLibraryIndexDirty();
   }
   Storage.markSessionOpen();
+  printStallProbeRecordsAndAddBootToBootsProbeAndStartStallProbe(lastSessionClosedInOrder);  // DEBUG stall probe
 
   HalSystem::checkPanic();
 
@@ -803,7 +1125,7 @@ void setup() {
   // Push the saved timezone's POSIX rule into the clock (migrating the legacy
   // UTC-offset setting on first boot after the update).
   timezones::applyToClock();
-  RECENT_BOOKS.loadFromFile();
+  RECENT_BOOKS.makeListFromEarlierListWhenAbsentAndCountBooks();
   I18N.setLanguage(static_cast<Language>(SETTINGS.language));
   KOREADER_STORE.loadFromFile();
   OPDS_STORE.loadFromFile();
@@ -838,6 +1160,7 @@ void setup() {
       if (!wakeHoldVerified && SETTINGS.shortPwrBtn != CrossPointSettings::SHORT_PWRBTN::SLEEP &&
           !(FREEINK_DEVICE_PICCO && gpio.isUsbConnected())) {
         LOG_DBG("MAIN", "Power-button wake not held through verification, sleeping");
+        markNewestBootOfBootsProbeAsEndedForUnheldPowerButton();  // DEBUG stall probe
         Storage.prepareForDeepSleep();
         powerManager.startDeepSleep(gpio);
       }
@@ -1000,6 +1323,8 @@ void loop() {
   static unsigned long maxLoopDuration = 0;
   const unsigned long loopStartTime = millis();
   static unsigned long lastMemPrint = 0;
+  stallProbeLoopBeatMs = millis();                             // DEBUG stall probe
+  stallProbeInReader = activityManager.isReaderActivity();     // DEBUG stall probe
 
   gpio.setSharedConfirmPowerShortPressEmitsPower(SETTINGS.shortPwrBtn == CrossPointSettings::SHORT_PWRBTN::SLEEP);
   mappedInputManager.update();
@@ -1087,6 +1412,10 @@ void loop() {
   const bool userInput = gpio.wasAnyPressed() || gpio.wasAnyReleased() || gpio.wasTouchActivity() ||
                          halTiltSensor.hadActivity() || remoteActed;
   if (userInput) lastInputTime = millis();
+  if (gpio.wasAnyPressed()) {  // DEBUG stall probe
+    if (stallProbePressesSinceRender == 0) stallProbeFirstPressSinceRenderMs = millis();
+    stallProbePressesSinceRender++;
+  }
   idleDisplayWhileAwake();
   if (userInput || activityManager.preventAutoSleep()) {
     lastActivityTime = millis();         // Reset inactivity timer

@@ -46,6 +46,12 @@ constexpr char FETCHED_DIR[] = "/.crosspoint/library_sync";
 constexpr char FETCHED_WALLPAPERS_PATH[] = "/.crosspoint/library_sync/wallpapers.txt";
 constexpr size_t MAX_FETCHED_LIST_BYTES = 32 * 1024;
 constexpr char WANTED_LIST_PATH[] = "/.crosspoint/library_sync/wanted.txt";
+// Lists of books that live only while a sync runs, on the card so that their size costs no memory:
+// the ids of the books the server has, the ids of the books its list showed as changed, and the
+// books to work on, one a line (see changedBookLineOf).
+constexpr char BOOKS_ON_SERVER_PATH[] = "/.crosspoint/library_sync/books_on_server.tmp";
+constexpr char CHANGED_BOOK_IDS_PATH[] = "/.crosspoint/library_sync/changed_book_ids.tmp";
+constexpr char CHANGED_BOOKS_PATH[] = "/.crosspoint/library_sync/changed_books.tmp";
 // The font supplement files fetched from the server. First line "V <server's version> <families
 // asked about, comma separated>", then one "Y <content version> <family>/<file name>" a file.
 constexpr char FETCHED_FONT_SUPPLEMENTS_PATH[] = "/.crosspoint/library_sync/font_supplements.txt";
@@ -347,6 +353,33 @@ std::string_view pathOfPositionLine(const std::string_view line) {
 
 bool writeLine(HalFile& file, const std::string& line) {
   return file.write(line.c_str(), line.size()) == line.size() && file.write("\n", 1) == 1;
+}
+
+// "<id> <version> <file count> <1 when the naming of the place is known, else 0> <the naming, or -
+// for none> <title>". The title comes last because it may hold spaces, and may be empty.
+std::string changedBookLineOf(const ChangedBook& book) {
+  return std::to_string(book.id) + " " + std::to_string(book.version) + " " + std::to_string(book.fileCount) + " " +
+         (book.readingDisplayKnown ? "1 " : "0 ") + (book.readingDisplay.empty() ? "-" : book.readingDisplay) + " " +
+         book.title;
+}
+
+// False when the line is not one changedBookLineOf wrote.
+bool parseChangedBookLine(const std::string_view line, ChangedBook& book) {
+  std::string_view fields[5];
+  size_t start = 0;
+  for (auto& field : fields) {
+    const size_t space = line.find(' ', start);
+    if (space == std::string_view::npos) return false;
+    field = line.substr(start, space - start);
+    start = space + 1;
+  }
+  book.id = toUnsigned(fields[0]);
+  book.version = toUnsigned(fields[1]);
+  book.fileCount = toInt(fields[2]);
+  book.readingDisplayKnown = fields[3] == "1";
+  book.readingDisplay = fields[4] == "-" ? std::string() : std::string(fields[4]);
+  book.title = std::string(line.substr(start));
+  return true;
 }
 
 // The folder, as the server names it, of the first file in a book's record; empty when the book has
@@ -1173,7 +1206,18 @@ Outcome Session::syncAndSaveState(const ServerStatus& status, const ProgressCall
     outcome.cancelled = true;
     return true;
   };
+  // The lists of books of this sync, see BOOKS_ON_SERVER_PATH. What an earlier sync left is removed.
+  IdRecordFile booksOnServer(BOOKS_ON_SERVER_PATH, sizeof(uint32_t));
+  IdRecordFile changedBookIds(CHANGED_BOOK_IDS_PATH, sizeof(uint32_t));
+  HalFile changedBooksFile;
+  booksOnServer.closeAndRemoveFile();
+  changedBookIds.closeAndRemoveFile();
   const auto finish = [&]() {
+    booksOnServer.closeAndRemoveFile();
+    changedBookIds.closeAndRemoveFile();
+    if (changedBooksFile) changedBooksFile.close();
+    if (Storage.exists(CHANGED_BOOKS_PATH)) Storage.remove(CHANGED_BOOKS_PATH);
+    store.closeBookVersions();
     if (libraryChanged) library::markLibraryIndexDirty();
     store.saveToFile();
     return outcome;
@@ -1211,10 +1255,18 @@ Outcome Session::syncAndSaveState(const ServerStatus& status, const ProgressCall
   }
 
   // ---- Which books changed on the server, and which it no longer has.
-  std::vector<ChangedBook> changedBooks;
-  std::vector<uint32_t> booksOnServer;
+  // How many books are in the list of books to work on, and how many of them were known before.
+  int changedBookCount = 0;
+  int changedKnownBookCount = 0;
+  Storage.mkdir(FETCHED_DIR);
+  bool bookListsWritten = Storage.openFileForWrite("LSYNC", CHANGED_BOOKS_PATH, changedBooksFile);
+  const auto appendChangedBook = [&](const ChangedBook& book) {
+    bookListsWritten = bookListsWritten && writeLine(changedBooksFile, changedBookLineOf(book));
+    changedBookCount++;
+  };
   const bool shelfChanged = status.shelfVersion != store.shelfVersion;
   if (shelfChanged) {
+    int booksListedCount = 0;
     uint32_t after = 0;
     for (bool more = true; more;) {
       more = false;
@@ -1227,14 +1279,18 @@ Outcome Session::syncAndSaveState(const ServerStatus& status, const ProgressCall
           const uint32_t id = toUnsigned(fields[1]);
           const uint32_t version = toUnsigned(fields[2]);
           const std::string readingDisplay = fields[4] == "-" ? std::string() : std::string(fields[4]);
-          booksOnServer.push_back(id);
+          bookListsWritten = bookListsWritten && booksOnServer.put(&id);
+          booksListedCount++;
           // The naming of the place goes to the book's folder right away, for every book that has one:
           // it is the book list's to say, whether or not the book itself changed.
           const std::string folder = folderOfFirstRecordedFile(id);
           if (!folder.empty()) reading_display::storeForFolder(sdPathOf(folder), readingDisplay);
-          if (store.versionOfBook(id) != version) {
-            changedBooks.push_back(
-                ChangedBook{id, version, std::string(fields[5]), toInt(fields[3]), readingDisplay, true});
+          uint32_t versionHere = 0;
+          const bool known = store.findVersionOfBook(id, versionHere);
+          if (versionHere != version) {
+            appendChangedBook(ChangedBook{id, version, std::string(fields[5]), toInt(fields[3]), readingDisplay, true});
+            bookListsWritten = bookListsWritten && changedBookIds.put(&id);
+            if (known) changedKnownBookCount++;
           }
         } else if (line.rfind("M ", 0) == 0) {
           after = toUnsigned(line.substr(2));
@@ -1244,16 +1300,24 @@ Outcome Session::syncAndSaveState(const ServerStatus& status, const ProgressCall
     }
     // A book list that does not hold as many books as the status said was not read right. Nothing may
     // be removed on the strength of it: every book missing from it would count as dropped.
-    if (static_cast<int>(booksOnServer.size()) != status.bookCount) {
-      outcome.error = "books " + std::to_string(booksOnServer.size()) + "/" + std::to_string(status.bookCount);
+    if (booksListedCount != status.bookCount) {
+      outcome.error = "books " + std::to_string(booksListedCount) + "/" + std::to_string(status.bookCount);
       return finish();
     }
-    // Books the server dropped: remove what was fetched of them.
-    std::vector<uint32_t> dropped;
-    for (const auto& [bookId, version] : store.bookVersions) {
-      if (std::find(booksOnServer.begin(), booksOnServer.end(), bookId) == booksOnServer.end()) dropped.push_back(bookId);
+    if (!bookListsWritten) {
+      outcome.error = std::string("write ") + BOOKS_ON_SERVER_PATH;
+      return finish();
     }
-    for (const uint32_t bookId : dropped) {
+    // Books the server dropped: remove what was fetched of them. From the last known book to the
+    // first, so that forgetting one moves only books already looked at.
+    for (uint32_t index = store.bookCount(); index-- > 0;) {
+      uint32_t bookId = 0;
+      uint32_t versionHere = 0;
+      if (!store.readBookAt(index, bookId, versionHere)) {
+        outcome.error = "read book versions";
+        return finish();
+      }
+      if (booksOnServer.contains(bookId)) continue;
       if (!foldJournalIntoRecord(bookId)) {
         outcome.error = "write " + fetchedListPathOf(bookId);
         return finish();
@@ -1276,17 +1340,21 @@ Outcome Session::syncAndSaveState(const ServerStatus& status, const ProgressCall
 
   // ---- Books that did not change: report positions that moved. One whose position was reported
   // before but is gone from the card joins the changed ones, so it is taken back from the server.
-  std::vector<uint32_t> unchangedBooks;
-  for (const auto& [bookId, version] : store.bookVersions) {
-    const bool changed = std::any_of(changedBooks.begin(), changedBooks.end(),
-                                     [id = bookId](const ChangedBook& book) { return book.id == id; });
-    if (!changed) unchangedBooks.push_back(bookId);
-  }
-  for (size_t i = 0; i < unchangedBooks.size(); ++i) {
-    const uint32_t bookId = unchangedBooks[i];
-    if (isStopRequested(Step::ReportingPositions, static_cast<int>(i), static_cast<int>(unchangedBooks.size()), "")) {
+  const uint32_t knownBookCount = store.bookCount();
+  const int unchangedBookCount = static_cast<int>(knownBookCount) - changedKnownBookCount;
+  int unchangedBooksDone = 0;
+  for (uint32_t index = 0; index < knownBookCount; ++index) {
+    uint32_t bookId = 0;
+    uint32_t versionHere = 0;
+    if (!store.readBookAt(index, bookId, versionHere)) {
+      outcome.error = "read book versions";
       return finish();
     }
+    if (changedBookIds.contains(bookId)) continue;
+    if (isStopRequested(Step::ReportingPositions, unchangedBooksDone, unchangedBookCount, "")) {
+      return finish();
+    }
+    unchangedBooksDone++;
     if (!foldJournalIntoRecord(bookId)) {
       outcome.error = "write " + fetchedListPathOf(bookId);
       return finish();
@@ -1307,8 +1375,7 @@ Outcome Session::syncAndSaveState(const ServerStatus& status, const ProgressCall
     if (positionLost) {
       // The book list names only books whose version changed; this one is named by its folder.
       const std::string folder = folderOfFirstRecordedFile(bookId);
-      changedBooks.push_back(ChangedBook{bookId, store.versionOfBook(bookId),
-                                         folder.substr(folder.find_last_of('/') + 1), recordedCount});
+      appendChangedBook(ChangedBook{bookId, versionHere, folder.substr(folder.find_last_of('/') + 1), recordedCount});
       continue;
     }
     if (!impl_->rewriteRecordAndRemoveUnlistedFilesAndTakeAndReportPositions(bookId, nullptr, positionsElsewhere, outcome,
@@ -1319,12 +1386,23 @@ Outcome Session::syncAndSaveState(const ServerStatus& status, const ProgressCall
 
   // ---- Changed books, one at a time: positions first, then the files.
   bool booksComplete = true;
-  for (size_t bookIndex = 0; bookIndex < changedBooks.size(); ++bookIndex) {
-    const ChangedBook book = changedBooks[bookIndex];
+  if (changedBooksFile) changedBooksFile.close();
+  if (!bookListsWritten) {
+    outcome.error = std::string("write ") + CHANGED_BOOKS_PATH;
+    return finish();
+  }
+  LineReader changedBooks;
+  changedBooks.open(CHANGED_BOOKS_PATH);
+  std::string changedBookLine;
+  int bookIndex = -1;
+  while (changedBooks.readNextLine(changedBookLine)) {
+    ChangedBook book;
+    if (!parseChangedBookLine(changedBookLine, book)) continue;
+    bookIndex++;
     currentTitle = book.title;
-    currentNumber = static_cast<int>(bookIndex) + 1;
-    currentCount = static_cast<int>(changedBooks.size());
-    if (isStopRequested(Step::CheckingBooks, static_cast<int>(bookIndex), static_cast<int>(changedBooks.size()), "")) {
+    currentNumber = bookIndex + 1;
+    currentCount = changedBookCount;
+    if (isStopRequested(Step::CheckingBooks, bookIndex, changedBookCount, "")) {
       booksComplete = false;
       break;
     }
@@ -1668,10 +1746,18 @@ Outcome Session::syncAndSaveState(const ServerStatus& status, const ProgressCall
   return finish();
 }
 
-std::vector<std::string> fetchedWallpaperNames() {
-  std::vector<std::string> names;
-  for (auto& file : loadFetchedWallpapers()) names.push_back(std::move(file.name));
-  return names;
+int fetchedWallpaperRankOf(const std::string& name) {
+  LineReader record;
+  if (!record.open(FETCHED_WALLPAPERS_PATH)) return -1;
+  std::string line;
+  int rank = 0;
+  while (record.readNextLine(line)) {
+    std::string_view fields[3];
+    if (line.rfind("W ", 0) != 0 || !splitFields(line, fields, 3)) continue;
+    if (fields[2] == name) return rank;
+    rank++;
+  }
+  return -1;
 }
 
 void forgetFetchedWallpaper(const std::string& name) {

@@ -998,6 +998,12 @@ public:
     return interactions_.hitPublished(x, y, action, out);
   }
 
+  // The interaction of `action` with `value` as the last render placed it; false when that
+  // render placed none.
+  bool findPublished(ActionId action, int16_t value, Interaction &out) const {
+    return interactions_.findPublished(action, value, out);
+  }
+
   // Drop a pending tap flash. Call from handlers that navigate to a different
   // screen: the tapped element no longer exists there, and an element on the
   // NEW screen with the same action/value would inherit the gray instead
